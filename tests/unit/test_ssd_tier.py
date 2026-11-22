@@ -8,6 +8,7 @@ import dataclasses
 import json
 import random
 import threading
+import time
 
 import pytest
 import torch
@@ -18,7 +19,7 @@ from hibana.cache.request_state import StateManager
 from hibana.cache.snapshot import Snapshot
 from hibana.cache.ssd import SsdTier
 from hibana.cache import ssd, ssd_store
-from hibana.cache.ssd_store import BLOCK, SsdStore, memory_backed
+from hibana.cache.ssd_store import BLOCK, SsdStore, drive_space, memory_backed
 from hibana.cache.state_pool import StatePool
 from hibana.engine.request import Request
 from hibana.engine.sampler import SamplingParams
@@ -351,6 +352,82 @@ def test_a_store_kept_in_memory_is_refused(tmp_path, monkeypatch):
     monkeypatch.setattr(ssd_store, "memory_backed", lambda path: "tmpfs")
     with pytest.raises(OSError, match="HIBANA_SSD_DIR"):
         SsdStore(tmp_path, {})
+
+
+GIB = 2**30
+SPARK4 = (51_808_354_304, 4_031_871_553_536)  # a shared 3.7 TB drive with 48.25 GiB free: less than its 64 GiB reserve
+
+
+@pytest.mark.parametrize("requested, stored, free, size, budget", [
+    (2 * GIB, 0, *SPARK4, 0),
+    (64 * GIB, 0, 150 * 10**9, 10**12, 64 * GIB),  # fits beside the reserve
+    (200 * GIB, 0, 150 * 10**9, 10**12, 150 * 10**9 - 64 * GIB),
+    (200 * GIB, 30 * GIB + 12 * 1024, 40 * GIB, 4 * 10**12, 30 * GIB + 12 * 1024),  # every stored byte, however tight
+    (200 * GIB, 0, 30 * GIB, 100 * GIB, 20 * GIB),  # a small drive keeps a tenth
+    (2 * GIB, 0, 1500 * 10**9, 4 * 10**12, 2 * GIB),
+])
+def test_the_drive_budget_leaves_a_tenth_of_the_drive_at_most_64_gib_free(requested, stored, free, size, budget):
+    assert ssd.drive_budget(requested, stored, free, size) == budget
+
+
+def enable(cache, kv, sp, tmp_path, ssd_gib=2.0) -> list[str]:
+    """`Executor.enable_ssd_tier` on the cache, as a server enables it after warmup; returns its log."""
+    from hibana.engine import config
+    from hibana.engine.executor import Executor
+    ex = Executor.__new__(Executor)
+    ex.state, ex.kv_pool, ex.state_pool, ex.device, ex.spec = StateManager(kv, sp, cache), kv, sp, CPU, None
+    ex._cache_identity = lambda: IDENTITY
+    lines = []
+    with config.using(config.current().replace(ssd=True, ssd_dir=str(tmp_path), ssd_gib=ssd_gib, ssd_block_tokens=BLOCK)):
+        ex.enable_ssd_tier(log=lines.append)
+    return lines
+
+
+def test_a_tier_whose_budget_holds_no_prefix_is_off(tmp_path, monkeypatch):
+    monkeypatch.setattr(ssd_store, "drive_space", lambda path: SPARK4)
+    kv, sp = CpuKvPool(4096, CPU, target=TINY), StatePool(8, CPU, target=TINY)
+    cache = RadixCache(kv, sp, CPU)
+    log = "\n".join(enable(cache, kv, sp, tmp_path))
+    assert cache.ssd is None and cache.ssd_nodes == 0
+    assert "disabled" in log and "48.3 GiB free, 64.0 GiB kept free" in log
+
+
+def test_the_least_budget_is_what_the_shortest_kept_prefix_takes_on_the_drive(tmp_path):
+    cache, tier, kv, sp, feats = engine(tmp_path)
+    tier.codecs.clear()  # no drafter payload, which the least budget cannot know before one is written
+    tier.min_tokens = len(IDS)
+    release(cache, tier, kv, sp, feats, IDS, seed=2)
+    settle(cache, tier)
+    evict_all(cache, kv)
+    settle(cache, tier)
+    assert tier.prefixes == 1 and tier.used == tier.min_budget
+
+
+def test_a_capped_budget_keeps_every_stored_byte(tmp_path, monkeypatch):
+    free, size = drive_space(tmp_path)
+    assert 0 <= free <= size and size > 0
+    cache, tier, kv, sp, feats = engine(tmp_path)
+    release(cache, tier, kv, sp, feats, IDS, seed=2)
+    settle(cache, tier)
+    evict_all(cache, kv)
+    settle(cache, tier)
+    stale = tmp_path / "v2" / "e9"  # an old epoch, removed in the background when the store opens
+    (stale / "ab").mkdir(parents=True)
+    rmtree = ssd_store.shutil.rmtree
+    monkeypatch.setattr(ssd_store.shutil, "rmtree", lambda path, **kw: (time.sleep(0.2), rmtree(path, **kw)))
+
+    def spark4(path):
+        assert not stale.exists()  # measured once the old epoch's space is free
+        return SPARK4
+
+    monkeypatch.setattr(ssd_store, "drive_space", spark4)
+    cache2 = RadixCache(kv, sp, CPU)
+    log = "\n".join(enable(cache2, kv, sp, tmp_path))
+    tier2 = cache2.ssd
+    assert tier2 is not None and tier2.prefixes == 1 and tier2.budget == tier2.used, log
+    assert "64.0 GiB kept free" in log
+    tier2.step(cache2)
+    assert tier2.deleted == 0 and tier2.prefixes == 1
 
 
 class Peer:

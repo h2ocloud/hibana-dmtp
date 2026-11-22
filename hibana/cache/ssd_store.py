@@ -201,6 +201,13 @@ def memory_backed(path, mounts: str | None = None) -> str | None:
     return fstype if fstype in ("tmpfs", "ramfs") else None
 
 
+def drive_space(path) -> tuple[int, int]:
+    """The bytes this user can write on `path`'s filesystem (what `df` reports as available: space the filesystem
+    keeps for root does not count as free) and the filesystem's size."""
+    fs = os.statvfs(path)
+    return fs.f_bavail * fs.f_frsize, fs.f_blocks * fs.f_frsize
+
+
 _LOCKED: dict[str, int] = {}  # stores this process holds: a store opened again here (a restart in tests) keeps the lock
 
 
@@ -249,8 +256,8 @@ class SsdStore:
         self.dir = self.base / f"e{self.epoch}"
         self.dir.mkdir(exist_ok=True)
         stale = [p for p in self.base.iterdir() if p.is_dir() and p != self.dir]  # older epochs and trash a crash left behind
-        if stale:
-            threading.Thread(target=lambda: [shutil.rmtree(p, ignore_errors=True) for p in stale], daemon=True).start()
+        self._sweep = threading.Thread(target=lambda: [shutil.rmtree(p, ignore_errors=True) for p in stale], daemon=True)
+        self._sweep.start()
         self.queues: list[queue.Queue] = [queue.Queue() for _ in range(writers)]  # one per writer, chosen by key
         self.done: deque = deque()  # per write, in submission order: a one-item list its writer fills with the completion
         self._filled = threading.Condition()  # a writer filled a completion (`wait_first`)
@@ -290,8 +297,10 @@ class SsdStore:
         self._queue(key).put(("delete", kind, key, None, None))
 
     def wait(self) -> None:
-        """Block until every queued write and delete has run (a writer fills a
-        write's slot before it marks the job done)."""
+        """Block until every queued write and delete has run, the removal of
+        stale epochs included (a writer fills a write's slot before it marks
+        the job done)."""
+        self._sweep.join()
         for q in self.queues:
             q.join()
 

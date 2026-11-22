@@ -157,7 +157,7 @@ def test_ssd_restores_mamba_state_and_continuation(model, tmp_path):
                                                ssd_block_tokens=64, kv_format="fp8", ssm_state="fp32")):
         ex = Executor(model, num_pages=4096, num_slots=10, max_batch=1, max_context=1024, use_cache=True)
         ex.enable_ssd_tier(log=print)
-        assert ex.cache.ssd is not None
+        assert ex.cache.ssd is not None and ex.cache.ssd.budget == 2**31
         ex.cache.ssd.min_tokens = ex.cache.ssd.min_hit = 1
         ids = [1001 + i % 20 for i in range(160)]
         params = SamplingParams(max_new_tokens=2, ignore_eos=True)
