@@ -296,6 +296,9 @@ class Attention:
         elif t <= kernels.GEMV_ROWS:
             p = kernels.gemv(x if sets == 3 else x[0], self.qkv, nq, nq + nk, self.qkv_scales)
             pq, pk, pv = p[:, :nq], p[:, nq:nq + nk], p[:, nq + nk:]
+        elif self.qkv_scales is not None and t <= kernels.QKV_ROWS:  # an E4M3 trunk
+            p = kernels.qkv(x if sets == 3 else x[0], self.qkv, nq, nq + nk, self.qkv_scales)
+            pq, pk, pv = p[:, :nq], p[:, nq:nq + nk], p[:, nq + nk:]
         else:
             pq, pk, pv = project(self.query, x[0]), project(self.wk, x[sets // 2]), project(self.wv, x[-1])
         caches = kv_pool.cache(visit)

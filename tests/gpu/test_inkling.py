@@ -561,3 +561,23 @@ def chat_ids(text: str) -> list[int]:
     from hibana.tokenizer import SnapshotTokenizer
     tok = SnapshotTokenizer(checkpoint())
     return tok.encode("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>" + text + "<|end_message|>")
+
+
+@pytest.mark.parametrize("sets", [1, 3])
+@pytest.mark.parametrize("rows", [5, 8, 9, 16, 17, 24])
+def test_qkv_matches_the_projections_in_fp64(rows, sets):
+    """`kernels.qkv` (decode's 5-24-row query, key and value on an E4M3 trunk) against the three projections in FP64
+    from the same E4M3 weights and BF16 inputs, a full-attention layer's shapes (key and value with their taps' rows,
+    1,056): every segment reads its own input set and its own scale, partial 8-row groups and output tiles included."""
+    from hibana.kernels import inkling as kernels
+    gen = torch.Generator().manual_seed(rows * 10 + sets)
+    nq, nk = 6560, 1056
+    sizes = (nq, nk, nk)
+    w = (torch.randn((sum(sizes), H), generator=gen) * 16).to(torch.float8_e4m3fn).to(DEVICE)
+    scales = torch.tensor([0.002, 0.003, 0.001], device=DEVICE)
+    x = torch.randn((sets, rows, H), generator=gen).to(torch.bfloat16).to(DEVICE)
+    got = kernels.qkv(x if sets == 3 else x[0], w, nq, nq + nk, scales)
+    parts = w.double().split(sizes)
+    want = torch.cat([x[min(i, sets - 1)].double() @ part.T * float(s) for i, (part, s) in enumerate(zip(parts, scales))], dim=1)
+    assert ((got.double() - want).abs().max() / want.abs().max()).item() < 0.01  # BF16 output: 2^-8 relative a value
+    assert cosine(got, want) > 0.99999

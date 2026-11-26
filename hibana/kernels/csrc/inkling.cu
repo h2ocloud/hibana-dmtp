@@ -6,6 +6,7 @@
 #include <torch/extension.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
+#include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -693,6 +694,127 @@ __global__ void __launch_bounds__(kGemvMaxSplit * kGemvPerBlock * 32) gemv_kerne
   }
 }
 
+// Query, key and value of 5-24 rows on the tensor cores (`qkv`): a block takes kQkvTile output rows of one segment,
+// converts their E4M3 weights to BF16 in shared memory a kQkvK-column step at a time (the next step's bytes already in
+// registers) and multiplies them with the rows' BF16 inputs (m16n8k16, FP32 accumulation, one 8-row group of inputs a
+// product), kQkvSplit warp groups each taking a quarter of a step's columns and adding their sums in order at the end.
+// Found by the kernel design agent. A call costs about one read of the matrix, less than three activation quantizations
+// and FP8 GEMMs, and the activations stay BF16. The sum order differs from `gemv_kernel`'s, so a row's result depends
+// on whether it runs here or there.
+constexpr int kQkvTile = 32;   // output rows a block
+constexpr int kQkvK = 256;     // columns a step
+constexpr int kQkvSplit = 4;   // warp groups splitting a step's columns
+constexpr int kQkvThreads = kQkvTile * 2 * kQkvSplit;
+
+__device__ __forceinline__ unsigned load_pair(const uint16_t* p) { return *reinterpret_cast<const unsigned*>(p); }
+__device__ __forceinline__ void mma_bf16(float* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <int NT>  // 8-row groups of inputs: rows <= 8 NT
+__global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ w,
+                                                          const float* __restrict__ scales, uint16_t* __restrict__ y, int rows, int k,
+                                                          int n, int first, int second, int64_t set_stride) {
+  grid_launch();
+  int tile = blockIdx.x, seg = 0, begin = 0, end = first;
+  const int tiles0 = (first + kQkvTile - 1) / kQkvTile, tiles1 = (second - first + kQkvTile - 1) / kQkvTile;
+  if (tile >= tiles0) {
+    tile -= tiles0, seg = 1, begin = first, end = second;
+    if (tile >= tiles1) tile -= tiles1, seg = 2, begin = second, end = n;
+  }
+  const int base = begin + tile * kQkvTile;
+  const int tid = threadIdx.x, warp = (tid / 32) % (kQkvTile / 16), part = tid / (kQkvTile * 2), lane = tid % 32;
+  const int r = lane / 4, kp = lane % 4 * 2;
+  const uint16_t* xs = x + seg * set_stride;
+  __shared__ uint16_t sw[kQkvTile][kQkvK + 8];
+  __shared__ uint16_t sx[NT * 8][kQkvK + 8];
+  float c[NT][4] = {};
+  constexpr int WP = kQkvK / (32 * kQkvSplit);                          // 16-byte weight loads a thread a step
+  constexpr int XP = (NT * 8 * kQkvK + kQkvThreads * 8 - 1) / (kQkvThreads * 8);  // and input loads
+  uint4 wr[WP], xr[XP];
+  const int steps = k / kQkvK;
+  for (int step = -1; step < steps; ++step) {
+    const int kb = (step + 1) * kQkvK;
+    if (kb < k) {  // the next step's bytes into registers
+#pragma unroll
+      for (int j = 0; j < WP; ++j) {
+        const int i = tid * 16 + j * kQkvThreads * 16, rr = i / kQkvK, kk = i % kQkvK;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (base + rr < end) {
+          const uint8_t* p = w + static_cast<int64_t>(base + rr) * k + kb + kk;
+          asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+        }
+        wr[j] = v;
+      }
+      if (step < 0) grid_wait();  // the inputs are the previous kernel's
+#pragma unroll
+      for (int j = 0; j < XP; ++j) {
+        const int i = tid * 8 + j * kQkvThreads * 8, t = i / kQkvK, kk = i % kQkvK;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (t < rows) {
+          const uint16_t* p = xs + static_cast<int64_t>(t) * k + kb + kk;
+          asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+        }
+        xr[j] = v;
+      }
+    }
+    if (step >= 0) {  // this step's products from shared memory
+#pragma unroll
+      for (int ki = 0; ki < kQkvK / kQkvSplit; ki += 16) {
+        const int kc = part * (kQkvK / kQkvSplit) + ki;
+        const unsigned a0 = load_pair(&sw[warp * 16 + r][kc + kp]), a1 = load_pair(&sw[warp * 16 + r + 8][kc + kp]);
+        const unsigned a2 = load_pair(&sw[warp * 16 + r][kc + kp + 8]), a3 = load_pair(&sw[warp * 16 + r + 8][kc + kp + 8]);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) mma_bf16(c[t], a0, a1, a2, a3, load_pair(&sx[t * 8 + r][kc + kp]), load_pair(&sx[t * 8 + r][kc + kp + 8]));
+      }
+      __syncthreads();
+    }
+    if (kb < k) {  // the next step into shared memory, the weights as BF16 (exact from E4M3)
+#pragma unroll
+      for (int j = 0; j < WP; ++j) {
+        const int i = tid * 16 + j * kQkvThreads * 16, rr = i / kQkvK, kk = i % kQkvK;
+        const uint16_t* vp = reinterpret_cast<const uint16_t*>(&wr[j]);
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+          const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(vp[p], __NV_E4M3)));
+          *reinterpret_cast<__nv_bfloat162*>(&sw[rr][kk + 2 * p]) = __floats2bfloat162_rn(f.x, f.y);
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < XP; ++j) {
+        const int i = tid * 8 + j * kQkvThreads * 8, t = i / kQkvK, kk = i % kQkvK;
+        if (t < NT * 8) *reinterpret_cast<uint4*>(&sx[t][kk]) = xr[j];
+      }
+      __syncthreads();
+    }
+  }
+  __shared__ float partial[kQkvSplit][NT * 8][kQkvTile];
+#pragma unroll
+  for (int t = 0; t < NT; ++t) {
+    const int token = t * 8 + lane % 4 * 2;
+#pragma unroll
+    for (int z = 0; z < 4; ++z) partial[part][token + z % 2][warp * 16 + r + (z / 2) * 8] = c[t][z];
+  }
+  __syncthreads();
+  if (part != 0) return;
+  const float scale = scales[seg];
+#pragma unroll
+  for (int t = 0; t < NT; ++t) {
+    const int token = t * 8 + lane % 4 * 2;
+#pragma unroll
+    for (int z = 0; z < 4; ++z) {
+      const int row = base + warp * 16 + r + (z / 2) * 8, tt = token + z % 2;
+      if (row < end && tt < rows) {
+        float v = partial[0][tt][row - base];
+#pragma unroll
+        for (int p = 1; p < kQkvSplit; ++p) v += partial[p][tt][row - base];
+        y[static_cast<int64_t>(tt) * n + row] = float_to_bf16(v * scale);
+      }
+    }
+  }
+}
+
 // -------------------------------------------------------------------------------------------------- experts
 //
 // The experts' products run on the tensor cores (`kernels/inkling_prefill.py`); `combine` sums each token's weighted
@@ -725,6 +847,7 @@ void check(bool ok, const char* what) { TORCH_CHECK(ok, "inkling kernels: ", wha
 
 // The decode glue's entry points (the kernels' comments have the arithmetic). An empty tensor stands for "none".
 torch::Tensor gemv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t second, torch::Tensor scales);
+torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t second, torch::Tensor scales);
 
 torch::Tensor mix(torch::Tensor states, int64_t count, torch::Tensor partial, torch::Tensor queries, int64_t outputs,
                   torch::Tensor down, torch::Tensor forget, torch::Tensor gain, torch::Tensor sources,
@@ -1013,6 +1136,41 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t seco
   return out;
 }
 
+// x [M, K] or [3, M, K] BF16 and w [N, K] E4M3, three stacked matrices (rows from `first` and `second`) each with its
+// FP32 scale, 5 <= M <= 24, K a multiple of 256 -> [M, N] BF16 (`qkv_kernel`). Programmatic dependent launch as `gemv`.
+torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t second, torch::Tensor scales) {
+  check(x.is_cuda() && (x.dim() == 2 || x.dim() == 3) && x.is_contiguous() && x.scalar_type() == torch::kBFloat16, "x must be contiguous BF16 [(S,) M, K]");
+  const int sets = x.dim() == 3 ? x.size(0) : 1, m = x.size(-2), k = x.size(-1), n = w.size(0);
+  check(w.dim() == 2 && w.is_contiguous() && w.scalar_type() == torch::kFloat8_e4m3fn && w.size(1) == k, "w must be contiguous E4M3 [N, K]");
+  check(0 < first && first < second && second < n && scales.scalar_type() == torch::kFloat32 && scales.is_contiguous() && scales.numel() == 3,
+        "w must be three stacked matrices, each with an FP32 scale");
+  check(m >= 5 && m <= 24 && k % kQkvK == 0 && (sets == 1 || sets == 3), "unexpected projection shape");
+  auto out = torch::empty({m, n}, x.options());
+  const auto* xp = reinterpret_cast<const uint16_t*>(x.data_ptr());
+  const auto* wp = reinterpret_cast<const uint8_t*>(w.data_ptr());
+  const float* sp = scales.data_ptr<float>();
+  auto* op = reinterpret_cast<uint16_t*>(out.data_ptr());
+  const int fi = first, si = second;
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3((fi + kQkvTile - 1) / kQkvTile + (si - fi + kQkvTile - 1) / kQkvTile + (n - si + kQkvTile - 1) / kQkvTile);
+  cfg.blockDim = dim3(kQkvThreads);
+  cfg.stream = c10::cuda::getCurrentCUDAStream();
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  const int64_t stride = sets > 1 ? static_cast<int64_t>(m) * k : 0;
+  if (m <= 8) {
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, qkv_kernel<1>, xp, wp, sp, op, m, k, n, fi, si, stride));
+  } else if (m <= 16) {
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, qkv_kernel<2>, xp, wp, sp, op, m, k, n, fi, si, stride));
+  } else {
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, qkv_kernel<3>, xp, wp, sp, op, m, k, n, fi, si, stride));
+  }
+  return out;
+}
+
 // x [R, W] BF16 or FP32, weight [W] FP32 or empty -> x rsqrt(mean(x^2) + eps) (* weight), BF16 or FP32 [R, W];
 // with `into` (FP32 [R, slots, W]) written to into[:, slot] instead.
 torch::Tensor rms(torch::Tensor x, torch::Tensor weight, double eps, bool out_bf16, torch::Tensor into, int64_t slot) {
@@ -1071,6 +1229,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("route", &route);
   m.def("route_logits", &route_logits);
   m.def("gemv", &gemv);
+  m.def("qkv", &qkv);
   m.def("rms", &rms);
   m.def("combine", &combine);
 }

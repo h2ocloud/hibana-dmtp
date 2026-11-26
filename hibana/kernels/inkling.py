@@ -17,6 +17,7 @@ from hibana.kernels.inkling_attention import attention  # noqa: F401 (re-exporte
 _SRC = Path(__file__).resolve().parent / "csrc" / "inkling.cu"
 MOE_ROWS = 64  # calls up to this many rows (decode, verification) route with `route`
 GEMV_ROWS = 4  # rows `gemv` stages in a launch
+QKV_ROWS = 24  # rows `qkv` takes (from GEMV_ROWS + 1)
 
 
 @lru_cache(maxsize=1)
@@ -92,6 +93,12 @@ def gemv(x: torch.Tensor, weight: torch.Tensor, first: int | None = None, second
     n = weight.shape[0]
     return _module().gemv(x, weight, n if first is None else first, n if second is None else second,
                           x.new_empty(0, dtype=torch.float32) if scales is None else scales)
+
+
+def qkv(x: torch.Tensor, weight: torch.Tensor, first: int, second: int, scales: torch.Tensor) -> torch.Tensor:
+    """`gemv` of GEMV_ROWS + 1 to QKV_ROWS rows on three stacked E4M3 matrices (query, key, value; K a multiple of
+    256), on the tensor cores, activations kept BF16: x [M, K] or [3, M, K] -> BF16 [M, N]."""
+    return _module().qkv(x, weight, first, second, scales)
 
 
 def combine(down: torch.Tensor, where: torch.Tensor | None, weights: torch.Tensor) -> torch.Tensor:
