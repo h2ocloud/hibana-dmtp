@@ -18,7 +18,9 @@ from dataclasses import dataclass
 
 import torch
 
+from hibana.engine.config import current
 from hibana.kernels import inkling as kernels
+from hibana.kernels import inkling_attention as tensor_core
 from hibana.kernels import inkling_prefill as prefill
 from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.inkling import config as c
@@ -223,6 +225,7 @@ class Attention:
         self.r_scale = get("rel_l2_clip.scale").float().view(c.NUM_ATTENTION_HEADS, c.D_REL).contiguous()
         self.rel_proj = get("rel_logits_proj.proj").contiguous()  # [d_rel, extent]
         self.rel_proj_t = self.rel_proj.T.contiguous()  # by distance, for decode's attention kernel
+        self.tensor_core = current().inkling_attention == "tc"  # decode's attention on `kernels/inkling_attention.py`
         if local:
             self.k_taps = get("k_sconv.weight").float().view(c.KV_SIZE, c.CONV_KERNEL).contiguous()
             self.v_taps = get("v_sconv.weight").float().view(c.KV_SIZE, c.CONV_KERNEL).contiguous()
@@ -251,8 +254,13 @@ class Attention:
                                     positions, layout.state, layout.rows, visit, caches, layout.out_pages, not self.local,
                                     c.LOG_SCALING_FLOOR, c.LOG_SCALING_ALPHA, c.QK_CLIP, c.REL_CLIP, layout.windows, layout.steps)
         indptr, indices = layout.index
-        attn = kernels.attention(q, (rel, self.rel_proj_t), sink, caches, indptr, indices, layout.row_seq, layout.row_len,
-                                 None if not self.local else c.SLIDING_WINDOW, c.HEAD_DIM ** -0.5, pq, self.q_size + self.r_size, layout.steps)
+        window, gate_at = c.SLIDING_WINDOW if self.local else None, self.q_size + self.r_size
+        if self.tensor_core and layout.steps <= tensor_core.MAX_STEPS:  # more rows a sequence than any drafter verifies: the CUDA kernel
+            attn = tensor_core.attention(q, rel, self.rel_proj_t, sink, caches, indptr, indices, layout.row_len, window, c.HEAD_DIM ** -0.5,
+                                         pq, gate_at, layout.steps)
+        else:
+            attn = kernels.attention(q, (rel, self.rel_proj_t), sink, caches, indptr, indices, layout.row_seq, layout.row_len,
+                                     window, c.HEAD_DIM ** -0.5, pq, gate_at, layout.steps)
         return project(self.wo, attn.view(t, self.q_size))
 
     def forward(self, xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor, positions: torch.Tensor, layout: Layout,

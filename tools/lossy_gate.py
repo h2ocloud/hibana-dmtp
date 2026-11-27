@@ -104,7 +104,7 @@ CHECKED = ("target", "profile", "w3_decode", "w3_checkpoint", "stable_numerics",
            "trunk_keep_bf16", "draft_vocab", "draft_head",
            "draft_head_rescore", "device_accept", "accept_default", "accept_soft", "accept_soft_gate",
            "qsa_sparse_graphs", "flashnext_experts", "ssm_state", "ssm_window",
-           "ssm_compensators", "bolt_experts", "inkling_trunk", "moe_keep", "moe_budget", "moe_budget_per_request")
+           "ssm_compensators", "bolt_experts", "inkling_trunk", "inkling_attention", "moe_keep", "moe_budget", "moe_budget_per_request")
 
 # Layer-3 stages: the sharar-eval suite each runs and the tasks its verdict reads (the suite's GSM8K-300 is the first
 # three shards of the full set, so the full stage reuses them).

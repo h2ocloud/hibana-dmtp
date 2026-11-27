@@ -44,14 +44,14 @@ def attn_res(blocks: list[torch.Tensor], partial: torch.Tensor, query: torch.Ten
 
 # The sources whose arithmetic writes what the SSD tier stores (K/V, convolution windows, the drafter's context)
 KERNEL_SOURCES = tuple(Path(kernels.__file__).parent / name for name in
-                       ("csrc/inkling.cu", "inkling.py", "inkling_prefill.py", "inkling_dspark.py"))
+                       ("csrc/inkling.cu", "inkling.py", "inkling_attention.py", "inkling_prefill.py", "inkling_dspark.py"))
 
 
 def arithmetic_identity(cfg) -> dict:
-    """What the SSD store keys an Inkling server's stored prefixes by beyond the checkpoint: the trunk's format, expert
-    sharing and the kernels' sources, each of which changes the K/V, convolution windows and drafter context a prefix
-    leaves, so a server never restores another's."""
-    identity = {"trunk": cfg.inkling_trunk,
+    """What the SSD store keys an Inkling server's stored prefixes by beyond the checkpoint: the trunk's format, the
+    decode attention kernel, expert sharing and the kernels' sources, each of which changes the K/V, convolution
+    windows and drafter context a prefix leaves, so a server never restores another's."""
+    identity = {"trunk": cfg.inkling_trunk, "attention": cfg.inkling_attention,
                 "kernels": hashlib.sha256(b"".join(p.read_bytes() for p in KERNEL_SOURCES)).hexdigest()[:16]}
     if 0 < cfg.moe_keep < c.EXPERTS_PER_TOKEN:  # Moe.keep: sharing on
         identity["moe_sharing"] = f"{cfg.moe_keep}:{cfg.moe_budget_per_request}:{cfg.moe_budget}"
