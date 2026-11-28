@@ -104,7 +104,6 @@ class EngineConfig:
     flashnext_trunk: str = "fp8"              # HIBANA_FLASHNEXT_TRUNK: bf16 | fp8
     trunk_keep_bf16: str | None = None        # HIBANA_TRUNK_KEEP_BF16: regex of Flash-Next projections kept BF16
     inkling_trunk: str = "bf16"               # HIBANA_INKLING_TRUNK: bf16 (the checkpoint's) | fp8 (attention projections and head at load)
-    inkling_attention: str = "cuda"           # HIBANA_INKLING_ATTENTION: decode and verification attention: cuda (csrc/inkling.cu) | tc (tensor cores, kernels/inkling_attention.py)
     flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4
     bolt_experts: str = "b12x"                # HIBANA_BOLT_EXPERTS: b12x fused MoE (BF16 activations) | fp8 grouped native IQ2 | bf16 Triton weight-only
     vision: bool = False                      # HIBANA_VISION: load the checkpoint's vision encoder for image input
@@ -156,8 +155,6 @@ class EngineConfig:
     def __post_init__(self) -> None:
         if self.bolt_experts not in ("bf16", "fp8", "b12x"):
             raise ValueError(f"HIBANA_BOLT_EXPERTS must be bf16, fp8 or b12x; got {self.bolt_experts!r}")
-        if self.inkling_attention not in ("cuda", "tc"):
-            raise ValueError(f"HIBANA_INKLING_ATTENTION must be cuda or tc; got {self.inkling_attention!r}")
         if self.qsa_prefill_backend not in ("original", "auto", "optimized"):
             raise ValueError("HIBANA_QSA_PREFILL_BACKEND must be original, auto, or optimized; "
                              f"got {self.qsa_prefill_backend!r}")
@@ -199,7 +196,6 @@ class EngineConfig:
             flashnext_trunk=_str(e, "HIBANA_FLASHNEXT_TRUNK", "fp8"),
             trunk_keep_bf16=_str(e, "HIBANA_TRUNK_KEEP_BF16"),
             inkling_trunk=_str(e, "HIBANA_INKLING_TRUNK", "bf16"),
-            inkling_attention=_str(e, "HIBANA_INKLING_ATTENTION", "cuda"),
             flashnext_experts=_str(e, "HIBANA_FLASHNEXT_EXPERTS", "w3"),
             bolt_experts=_str(e, "HIBANA_BOLT_EXPERTS", "b12x"),
             vision=_flag(e, "HIBANA_VISION"),

@@ -338,16 +338,14 @@ def test_a_restart_deletes_epochs_a_crash_left_behind(tmp_path):
 
 
 def test_inkling_store_identity_keeps_trunks_sharing_and_kernels_apart(monkeypatch, tmp_path):
-    """An Inkling server's stored prefixes are keyed by its trunk format, its expert sharing, its decode attention
-    kernel and its kernels' sources, so a `fast` server never restores what an `exact` one stored, nor a server what
-    an older or another kernel wrote."""
+    """An Inkling server's stored prefixes are keyed by its trunk format, its expert sharing and its kernels' sources, so
+    a `fast` server never restores what an `exact` one stored, nor a server what an older kernel wrote."""
     from hibana.engine.config import EngineConfig
     from hibana.model.inkling import model
     base = EngineConfig.from_env({})
-    arms = [base, base.replace(inkling_trunk="fp8"), base.replace(inkling_trunk="fp8", moe_keep=4, moe_budget_per_request=12, moe_budget=48),
-            base.replace(inkling_attention="tc")]
+    arms = [base, base.replace(inkling_trunk="fp8"), base.replace(inkling_trunk="fp8", moe_keep=4, moe_budget_per_request=12, moe_budget=48)]
     seen = [json.dumps(model.arithmetic_identity(cfg), sort_keys=True) for cfg in arms]
-    assert len(set(seen)) == 4, seen
+    assert len(set(seen)) == 3, seen
     assert "moe_sharing" not in model.arithmetic_identity(base.replace(moe_keep=8))  # keep all 8: no sharing
     changed = tmp_path / "inkling.cu"
     changed.write_bytes(model.KERNEL_SOURCES[0].read_bytes() + b"// changed\n")

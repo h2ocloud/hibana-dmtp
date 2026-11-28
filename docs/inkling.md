@@ -47,7 +47,7 @@ visit to its layer and pass): a visit is what holds per-request state.
 | `moe.py` | The router and the experts: a pair at a time for decode, grouped by expert for prefill |
 | `dspark.py` | The bundled DSpark drafter: its block forward, context K/V and recurrent head |
 | `kernels/inkling.py`, `kernels/csrc/inkling.cu` | The decode and verification kernels |
-| `kernels/inkling_attention.py` | Decode and verification attention on tensor cores (`HIBANA_INKLING_ATTENTION=tc`) |
+| `kernels/inkling_attention.py` | Decode and verification attention on the tensor cores, and the drafter's |
 | `kernels/inkling_prefill.py` | Prefill's kernels: attention, grouped experts, convolutions, message gates; every call's expert products |
 | `kernels/inkling_dspark.py` | The drafter's kernels: low-row projections, norms and rotation, the recurrent head's gate and vocabulary step |
 | `proposers/dspark.py` | The drafter's adapter to the speculative driver |
@@ -84,22 +84,22 @@ PyTorch operators:
 - **Decode and verification** (one row a request, or the pending token and its drafts; in CUDA graphs) run
   `decode_visit` on the kernels of `csrc/inkling.cu`, about 20 launches a visit: `mix` (the block attention
   residual, the message gate, the RMS norm), the projections, `prep` (queries, relative logits, convolved keys and
-  values written to their page), `attention` over the pages the engine planned, `conv`, `route` and the experts on
-  the checkpoint's packed NVFP4 (layers 0-19) and MXFP8 (layers 20-23) tensors: the tensor cores' block-scaled
-  product a (row, expert) pair at a time (`pair_mm`), the activation in the up projection's epilogue, and above 24
-  rows the pairs sorted by expert on the GPU as prefill's are. A verified row's convolutions read
+  values written to their page), the attention over the pages the engine planned (`kernels/inkling_attention.py`,
+  below), `conv`, `route` and the experts on the checkpoint's packed NVFP4 (layers 0-19) and MXFP8 (layers 20-23)
+  tensors: the tensor cores' block-scaled product a (row, expert) pair at a time (`pair_mm`), the activation in the
+  up projection's epilogue, and above 24 rows the pairs sorted by expert on the GPU as prefill's are. A verified row's convolutions read
   its request's earlier rows, the stored windows stay as they are, and the window after each row is kept for the
   commit (`HIBANA_VERIFY_STATE=snapshots`: there is no recurrent state to reconstruct).
 
-`HIBANA_INKLING_ATTENTION=tc` (default `cuda`) runs that `attention` on the tensor cores instead
-(`kernels/inkling_attention.py`), for up to 21 rows a request: a program holds all of a request's rows and scores a
-share of its keys through two products with an online softmax, the relative bias computed inside from the rows'
-states, so a verification reads its keys once however many drafts it holds. Cold, one visit (`prep` and `attention`,
-FP8 pool): eight rows of one request over 32,005 keys of a full-attention layer 328 us against 821, over a 1,501-key
-sliding window 28.7 against 45.9; one row over the sliding window 26.5 against 30.6; eight rows of each of 16
-requests, sliding, 227 against 497. Its weights and values are FP16 where the CUDA kernel's are FP32, so the two
-differ in rounding, as decode and prefill do (below), and a server's SSD store is keyed by the choice. The DSpark
-drafter's own attention stays on the CUDA kernel.
+Decode and verification attention (`kernels/inkling_attention.py`, Triton) holds all of a request's rows in one
+program (up to 21, three query heads each) and scores a share of its keys through two tensor-core products with an
+online softmax, the relative bias computed inside from the rows' states and the projection rows of their distances,
+so a verification reads its keys once however many drafts it holds. A full layer's keys 1,024 or more behind the
+first row run as a second launch compiled without the bias; a merge kernel joins the splits with the sink and the
+output gate. Cold, one visit (`prep` and attention, FP8 pool), against the CUDA-core kernel it replaced: eight rows of
+one request over 32,005 keys of a full-attention layer 328 us against 821, over a 1,501-key sliding window 28.7
+against 45.9; one row over the sliding window 26.5 against 30.6; eight rows of each of 16 requests, sliding, 227
+against 497. The DSpark drafter's block attention is the same kernel without the bias.
 
 The decode kernels are bound by memory traffic: one block draws about 5 GB/s of cold weights on a GB10, so every
 kernel that reads more than a few tens of KB spreads over many blocks; a plain streaming read reaches about 240 GB/s,

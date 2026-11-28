@@ -575,7 +575,6 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
         _check(values.get("HIBANA_VERIFY_STATE", "snapshots") == "snapshots", "Inkling verifies with HIBANA_VERIFY_STATE=snapshots (it has no recurrent state to reconstruct)")
         _check(kv_format in ("fp8", "sim-bf16"), "Inkling supports FP8 KV, or sim-bf16 for parity")
         _check(values.get("HIBANA_INKLING_TRUNK", "bf16") in ("bf16", "fp8"), "HIBANA_INKLING_TRUNK must be bf16 or fp8")
-        _check(values.get("HIBANA_INKLING_ATTENTION", "cuda") in ("cuda", "tc"), "HIBANA_INKLING_ATTENTION must be cuda or tc")
     _check(proposer in ("mtp", "dflash2", "dspark"), f"HIBANA_PROPOSER must be mtp, dflash2 or dspark (got {proposer!r})")
     _check(proposer != "dspark" or name == "inkling", "HIBANA_PROPOSER=dspark is Inkling's bundled drafter")
     _check(proposer != "mtp" or name != "inkling", "Inkling has no MTP head: HIBANA_PROPOSER=dspark or dflash2")

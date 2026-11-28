@@ -1,23 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inkling 2's decode and verification attention on tensor cores, split over the keys, with the relative bias
-computed in the kernel: what `inkling.attention` computes on CUDA cores (the bias from the rows' states and the
-projection, never materialized), selected by `HIBANA_INKLING_ATTENTION=tc`.
+computed in the kernel from the rows' states and the projection (never materialized); without the bias, the DSpark
+drafter's block attention.
 
 grid (sequences, KV heads, splits): a program holds all of a sequence's rows (the pending token and its drafts, each
 with the KV head's three query heads: up to 64 packed rows) and scores one share of the sequence's keys through two
 tensor-core products with an online softmax, so the keys are read once however many drafts are verified. A key
 block that carries the bias (within E = 1,024 of a row) scores it per token: one K = 16 product of the token's three
 rows' states with the projection rows of its distances to the block's keys (a reversed contiguous range of the 32 KB
-table), rounded to BF16 as the CUDA kernel rounds it. A full layer's verification runs its far keys (E or more behind
+table), rounded to BF16 (as prefill rounds it). A full layer's verification runs its far keys (E or more behind
 the first row: no bias, no mask) as a separate launch compiled without the bias code, so the long stream keeps the
 lean kernel's registers and pipeline stages. A second kernel joins the splits with each row's sink and the output
 gate; a call of one launch and one split (16 sequences and more of a sliding layer or of one-row decode) writes its
 output from the scoring kernel.
 
-Cold caches, a GB10, FP8 pool, one visit (prep + attention), us, against `inkling.attention`: one sequence of eight
-rows over a 1,501-key sliding layer 45.9 -> 28.7, over 32,005 keys of a full layer 821 -> 328; sixteen sequences of
-eight rows, sliding, 497 -> 227; one row, sliding, 30.6 -> 26.5; eight sequences of eight rows over 16,384 keys of a
-full layer 3,114 -> 1,230 (reading their K/V once at 240 GB/s: 1,119).
+Cold caches, a GB10, FP8 pool, one visit (prep + attention), us, against the CUDA-core kernel this replaces (FP32
+FMAs, a cost that grew with the rows): one sequence of eight rows over a 1,501-key sliding layer 45.9 -> 28.7, over
+32,005 keys of a full layer 821 -> 328; sixteen sequences of eight rows, sliding, 497 -> 227; one row, sliding, 30.6
+-> 26.5; eight sequences of eight rows over 16,384 keys of a full layer 3,114 -> 1,230 (reading their K/V once at 240
+GB/s: 1,119).
 """
 
 from __future__ import annotations
@@ -34,9 +35,9 @@ MAX_STEPS = 21  # rows a sequence a program holds: 64 packed rows of three query
 @triton.jit
 def _block(q, m_i, l_i, acc, K, V, Proj, states, RowLen, seq, steps, Index, n, hi, kv_head, pos, qk_scale, H: tl.constexpr,
            G: tl.constexpr, D: tl.constexpr, E: tl.constexpr, WINDOW: tl.constexpr, FP8: tl.constexpr, BLOCK_N: tl.constexpr,
-           NEAR: tl.constexpr, STEPS: tl.constexpr):
+           NEAR: tl.constexpr, STEPS: tl.constexpr, BIAS: tl.constexpr):
     """Key block n (keys below `hi`) through the online softmax, scores in log2 units. Far (NEAR False): every key
-    visible to every row and at least E behind it, so no mask and no bias."""
+    visible to every row and at least E behind it, so no mask and no bias. BIAS False (the drafter): masked, no bias."""
     LOG2E: tl.constexpr = 1.4426950408889634
     offs = tl.arange(0, D)
     keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -52,16 +53,17 @@ def _block(q, m_i, l_i, acc, K, V, Proj, states, RowLen, seq, steps, Index, n, h
         visible = (behind >= 0) & key_valid[None, :]
         if WINDOW > 0:
             visible &= behind < WINDOW
-        # token t's three rows see key j at distance pos_t - j: one K = 16 product a token, its states masked to its rows
-        bias = tl.zeros(s.shape, tl.float32)
-        r = tl.arange(0, s.shape[0])
-        for t in tl.static_range(STEPS):
-            dist = tl.load(RowLen + seq * steps + t) - 1 - keys  # from each token's own position, not the first row's plus t
-            p = tl.load(Proj + dist[:, None] * 16 + tl.arange(0, 16)[None, :], mask=((dist >= 0) & (dist < E))[:, None], other=0.0)
-            a = tl.where((r // G == t)[:, None], states, 0.0).to(tl.bfloat16)
-            bias = tl.dot(a, tl.trans(p), bias)
-        bias = tl.where(visible & (behind < E), bias.to(tl.bfloat16).to(tl.float32), 0.0)
-        s = tl.where(visible, s + bias * LOG2E, float("-inf"))
+        if BIAS:
+            # token t's three rows see key j at distance pos_t - j: one K = 16 product a token, its states masked to its rows
+            bias = tl.zeros(s.shape, tl.float32)
+            r = tl.arange(0, s.shape[0])
+            for t in tl.static_range(STEPS):
+                dist = tl.load(RowLen + seq * steps + t) - 1 - keys  # from each token's own position, not the first row's plus t
+                p = tl.load(Proj + dist[:, None] * 16 + tl.arange(0, 16)[None, :], mask=((dist >= 0) & (dist < E))[:, None], other=0.0)
+                a = tl.where((r // G == t)[:, None], states, 0.0).to(tl.bfloat16)
+                bias = tl.dot(a, tl.trans(p), bias)
+            s += tl.where(visible & (behind < E), bias.to(tl.bfloat16).to(tl.float32), 0.0) * LOG2E
+        s = tl.where(visible, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
     else:
@@ -82,7 +84,7 @@ def _block(q, m_i, l_i, acc, K, V, Proj, states, RowLen, seq, steps, Index, n, h
 def _attention_split(Q, K, V, States, Proj, Indptr, Indices, RowLen, Part, Stat, Sink, Gate, Out, gate_stride, gate_at, scale, steps,
                      split_off, total_splits, H: tl.constexpr, G: tl.constexpr, D: tl.constexpr, E: tl.constexpr,
                      WINDOW: tl.constexpr, FP8: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FINAL: tl.constexpr,
-                     GATED: tl.constexpr, STEPS: tl.constexpr, PART: tl.constexpr, FAR_N: tl.constexpr):
+                     GATED: tl.constexpr, STEPS: tl.constexpr, PART: tl.constexpr, FAR_N: tl.constexpr, BIAS: tl.constexpr):
     """PART 0: all of the rows' keys; 1: a full layer's far keys (compiled without the bias); 2: its near keys. The
     far/near boundary is a multiple of FAR_N, the larger of the two launches' blocks. FINAL (one split in all): the
     program joins the sink, gates and writes BF16 rows itself; otherwise its split's weighted values go to `Part` and
@@ -129,16 +131,16 @@ def _attention_split(Q, K, V, States, Proj, Indptr, Indices, RowLen, Part, Stat,
     acc = tl.zeros([BLOCK_M, D], tl.float32)
     idx = Indices + base
     states = tl.zeros([BLOCK_M, 16], tl.bfloat16)
-    if PART != 1:  # the rows' relative states [R, heads, 16] (BF16-valued FP32)
+    if BIAS and PART != 1:  # the rows' relative states [R, heads, 16] (BF16-valued FP32)
         states = tl.load(States + row[:, None] * 16 + tl.arange(0, 16)[None, :], mask=valid[:, None], other=0.0).to(tl.bfloat16)
     if PART != 2:
         for n in range(b0, far):
             m_i, l_i, acc = _block(q, m_i, l_i, acc, K, V, Proj, states, RowLen, seq, steps, idx, n, stop, kv_head, pos,
-                                   scale * LOG2E, H, G, D, E, WINDOW, FP8, BLOCK_N, False, STEPS)
+                                   scale * LOG2E, H, G, D, E, WINDOW, FP8, BLOCK_N, False, STEPS, BIAS)
     if PART != 1:
         for n in range(far, b1):
             m_i, l_i, acc = _block(q, m_i, l_i, acc, K, V, Proj, states, RowLen, seq, steps, idx, n, stop, kv_head, pos,
-                                   scale * LOG2E, H, G, D, E, WINDOW, FP8, BLOCK_N, True, STEPS)
+                                   scale * LOG2E, H, G, D, E, WINDOW, FP8, BLOCK_N, True, STEPS, BIAS)
     if FINAL:
         total = l_i + tl.exp2(tl.load(Sink + row, mask=valid, other=0.0) * LOG2E - m_i)
         out = acc / total[:, None]
@@ -193,12 +195,12 @@ def _launches(seqs: int, steps: int, kv_heads: int, window: int | None) -> list[
     return [(1, splits, 128, 3, 8 if wide else 4), (2, splits, 32, 2 if wide else 3, 4)]
 
 
-def attention(q: torch.Tensor, states: torch.Tensor, proj: torch.Tensor, sink: torch.Tensor, caches: tuple[torch.Tensor, torch.Tensor],
+def attention(q: torch.Tensor, states: torch.Tensor | None, proj: torch.Tensor | None, sink: torch.Tensor, caches: tuple[torch.Tensor, torch.Tensor],
               indptr: torch.Tensor, indices: torch.Tensor, row_len: torch.Tensor, window: int | None, scale: float,
               gate: torch.Tensor | None = None, gate_offset: int = 0, steps: int = 1) -> torch.Tensor:
-    """`inkling.attention` on tensor cores: q [R, heads, 128] BF16; states [R, heads, 16] FP32 (BF16-valued, prep's
-    `rel`) and proj [extent, 16] BF16 give the bias; sink [R, heads] FP32; caches the [pages, 1, kv_heads, 128] E4M3 or
-    BF16 pool; indptr, indices int32, each sequence's pages by position; row r sees the first row_len[r] (int32) keys
+    """q [R, heads, 128] BF16; states [R, heads, 16] FP32 (BF16-valued, prep's `rel`) and proj [extent, 16] BF16 give
+    the bias (both None: none, the DSpark drafter's attention); sink [R, heads] FP32; caches the [pages, 1, kv_heads,
+    128] E4M3 or BF16 pool; indptr, indices int32, each sequence's pages by position; row r sees the first row_len[r] (int32) keys
     of its sequence (its own last), the last `window` in a sliding layer; with `gate` (BF16 rows), the output times
     sigmoid(gate[:, gate_offset + head * 128 + d]). Rows come `steps` (<= MAX_STEPS) to a sequence, at consecutive
     positions (the first sees the fewest keys, the last the most). -> [R, heads, 128] BF16."""
@@ -213,18 +215,19 @@ def attention(q: torch.Tensor, states: torch.Tensor, proj: torch.Tensor, sink: t
     launches = _launches(seqs, steps, kv_heads, window)
     total = sum(splits for _, splits, _, _, _ in launches)
     far_n = max(block_n for _, _, block_n, _, _ in launches)
-    final, gated = total == 1, gate is not None
+    final, gated, biased = total == 1, gate is not None, states is not None
     out = torch.empty_like(q)
     part = torch.empty((0 if final else rows * heads * total, dim), dtype=torch.float32, device=q.device)
     stat = torch.empty((0 if final else rows * heads * total, 2), dtype=torch.float32, device=q.device)
-    gate_rows, gate_stride = (gate, gate.stride(0)) if gated else (q, 0)  # ungated: a pointer the kernels do not read
+    gate_rows, gate_stride = (gate, gate.stride(0)) if gated else (q, 0)  # ungated, unbiased: pointers the kernels do not read
+    states, proj = (states, proj) if biased else (q, q)
     split_off = 0
     for which, splits, block_n, stages, warps in launches:
         _attention_split[(seqs, kv_heads, splits)](
             q, k_pool, v_pool, states, proj, indptr, indices, row_len, part, stat, sink, gate_rows, out, gate_stride, gate_offset,
-            scale, steps, split_off, total, H=heads, G=group, D=dim, E=proj.shape[0], WINDOW=window or 0,
+            scale, steps, split_off, total, H=heads, G=group, D=dim, E=proj.shape[0] if biased else 0, WINDOW=window or 0,
             FP8=k_pool.dtype == torch.float8_e4m3fn, BLOCK_M=block_m, BLOCK_N=block_n, FINAL=final, GATED=gated, STEPS=steps,
-            PART=which, FAR_N=far_n, num_warps=warps, num_stages=stages)
+            PART=which, FAR_N=far_n, BIAS=biased, num_warps=warps, num_stages=stages)
         split_off += splits
     if not final:
         _attention_merge[(rows * heads,)](part, stat, sink, gate_rows, out, gate_stride, gate_offset, SPLITS=total,

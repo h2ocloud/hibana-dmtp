@@ -18,9 +18,8 @@ from dataclasses import dataclass
 
 import torch
 
-from hibana.engine.config import current
 from hibana.kernels import inkling as kernels
-from hibana.kernels import inkling_attention as tensor_core
+from hibana.kernels import inkling_attention
 from hibana.kernels import inkling_prefill as prefill
 from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.inkling import config as c
@@ -83,11 +82,10 @@ class Layout:
     state: torch.Tensor | None  # [slots, visits, CONV_KERNEL - 1, CONV_WIDTH] BF16, oldest row first; None without a pool
     checkpoints: list[tuple[int, int, int]]  # (sequence, position, slot): windows to store inside this forward
     # decode and verification: each sequence's planned pages (int32 index pointers and page ids, its rows' own last),
-    # the rows' own pages, the sequences' state slots, and each row's sequence and visible keys (all int32)
+    # the rows' own pages, the sequences' state slots, and each row's visible keys (all int32)
     index: tuple[torch.Tensor, torch.Tensor] | None = None
     out_pages: torch.Tensor | None = None
     rows: torch.Tensor | None = None
-    row_seq: torch.Tensor | None = None
     row_len: torch.Tensor | None = None
     steps: int = 1  # rows a sequence: 1 in decode, the pending token and its drafts in verification
     windows: torch.Tensor | None = None  # verification: [sequences, steps, visits, 3, width], the windows after each row
@@ -225,7 +223,6 @@ class Attention:
         self.r_scale = get("rel_l2_clip.scale").float().view(c.NUM_ATTENTION_HEADS, c.D_REL).contiguous()
         self.rel_proj = get("rel_logits_proj.proj").contiguous()  # [d_rel, extent]
         self.rel_proj_t = self.rel_proj.T.contiguous()  # by distance, for decode's attention kernel
-        self.tensor_core = current().inkling_attention == "tc"  # decode's attention on `kernels/inkling_attention.py`
         if local:
             self.k_taps = get("k_sconv.weight").float().view(c.KV_SIZE, c.CONV_KERNEL).contiguous()
             self.v_taps = get("v_sconv.weight").float().view(c.KV_SIZE, c.CONV_KERNEL).contiguous()
@@ -254,13 +251,8 @@ class Attention:
                                     positions, layout.state, layout.rows, visit, caches, layout.out_pages, not self.local,
                                     c.LOG_SCALING_FLOOR, c.LOG_SCALING_ALPHA, c.QK_CLIP, c.REL_CLIP, layout.windows, layout.steps)
         indptr, indices = layout.index
-        window, gate_at = c.SLIDING_WINDOW if self.local else None, self.q_size + self.r_size
-        if self.tensor_core and layout.steps <= tensor_core.MAX_STEPS:  # more rows a sequence than any drafter verifies: the CUDA kernel
-            attn = tensor_core.attention(q, rel, self.rel_proj_t, sink, caches, indptr, indices, layout.row_len, window, c.HEAD_DIM ** -0.5,
-                                         pq, gate_at, layout.steps)
-        else:
-            attn = kernels.attention(q, (rel, self.rel_proj_t), sink, caches, indptr, indices, layout.row_seq, layout.row_len,
-                                     window, c.HEAD_DIM ** -0.5, pq, gate_at, layout.steps)
+        attn = inkling_attention.attention(q, rel, self.rel_proj_t, sink, caches, indptr, indices, layout.row_len,
+                                           c.SLIDING_WINDOW if self.local else None, c.HEAD_DIM ** -0.5, pq, self.q_size + self.r_size, layout.steps)
         return project(self.wo, attn.view(t, self.q_size))
 
     def forward(self, xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor, positions: torch.Tensor, layout: Layout,

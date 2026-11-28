@@ -1,5 +1,5 @@
-"""Inkling 2's CUDA kernels (`csrc/inkling.cu`), compiled on first use: decode and verification's attention, BF16 and
-FP8 projections and the steps between; `rms` and `combine` serve prefill too.
+"""Inkling 2's CUDA kernels (`csrc/inkling.cu`), compiled on first use: decode and verification's BF16 and FP8
+projections and the steps between (their attention is `inkling_attention`); `rms` and `combine` serve prefill too.
 """
 
 from __future__ import annotations
@@ -13,9 +13,6 @@ import torch
 
 _SRC = Path(__file__).resolve().parent / "csrc" / "inkling.cu"
 MOE_ROWS = 64  # calls up to this many rows (decode, verification) route with `route`
-# Key splits a (row group, KV head): 12 fill one 96-key chunk a block on a sliding layer (four rows 23.2 against 27.3
-# us in 16); 16 on a full layer (1,024 keys 18.9 against 22.9 us in 32, equal at 32,000).
-LOCAL_SPLITS, GLOBAL_SPLITS = 12, 16
 GEMV_ROWS = 4  # rows `gemv` stages in a launch
 
 
@@ -27,20 +24,6 @@ def _module():
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
     revision = hashlib.sha256(_SRC.read_bytes()).hexdigest()[:16]
     return load(name=f"hibana_inkling_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3"], verbose=False)
-
-
-def attention(q: torch.Tensor, rel: tuple[torch.Tensor, torch.Tensor] | None, sink: torch.Tensor, caches: tuple[torch.Tensor, torch.Tensor],
-              indptr: torch.Tensor, indices: torch.Tensor, row_seq: torch.Tensor, row_len: torch.Tensor,
-              window: int | None, scale: float, gate: torch.Tensor | None = None, gate_offset: int = 0, steps: int = 1) -> torch.Tensor:
-    """q [R, heads, 128] BF16 -> [R, heads, 128] BF16; row r sees the first `row_len[r]` pages of sequence
-    `row_seq[r]` (its own key last), the last `window` of them in a sliding-window layer. `rel` = (the rows'
-    relative-position states [R, heads, d_rel] FP32, the bias projection [extent, d_rel] BF16), or None for no bias.
-    With `gate` (BF16 rows), the output is multiplied by the sigmoid of the row's values from `gate_offset`. Rows
-    come `steps` to a sequence (verification: the pending token and its drafts), which share their key loads."""
-    none = q.new_empty(0)
-    states, proj = rel if rel is not None else (none, none)
-    return _module().attention(q, states, proj, sink, caches[0], caches[1], indptr, indices, row_seq, row_len,
-                               window or 0, LOCAL_SPLITS if window else GLOBAL_SPLITS, scale, none if gate is None else gate, gate_offset, steps)
 
 
 def mix(states: torch.Tensor, count: int, partial: torch.Tensor, queries: torch.Tensor, outputs: int, weight: torch.Tensor,

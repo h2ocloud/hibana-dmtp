@@ -48,10 +48,10 @@ KERNEL_SOURCES = tuple(Path(kernels.__file__).parent / name for name in
 
 
 def arithmetic_identity(cfg) -> dict:
-    """What the SSD store keys an Inkling server's stored prefixes by beyond the checkpoint: the trunk's format, the
-    decode attention kernel, expert sharing and the kernels' sources, each of which changes the K/V, convolution
-    windows and drafter context a prefix leaves, so a server never restores another's."""
-    identity = {"trunk": cfg.inkling_trunk, "attention": cfg.inkling_attention,
+    """What the SSD store keys an Inkling server's stored prefixes by beyond the checkpoint: the trunk's format, expert
+    sharing and the kernels' sources, each of which changes the K/V, convolution windows and drafter context a prefix
+    leaves, so a server never restores another's."""
+    identity = {"trunk": cfg.inkling_trunk,
                 "kernels": hashlib.sha256(b"".join(p.read_bytes() for p in KERNEL_SOURCES)).hexdigest()[:16]}
     if 0 < cfg.moe_keep < c.EXPERTS_PER_TOKEN:  # Moe.keep: sharing on
         identity["moe_sharing"] = f"{cfg.moe_keep}:{cfg.moe_budget_per_request}:{cfg.moe_budget}"
@@ -298,10 +298,9 @@ class Inkling:
             decode = ctx.mode == "decode"
             wrapper = ctx.decode_wrapper if decode else ctx.paged_prefill_wrapper
             steps = 1 if decode else ctx.verify_steps
-            row_seq = torch.arange(rows, dtype=torch.int32, device=self.device)
             return Layout([], state, [], (wrapper._paged_kv_indptr_buf, wrapper._paged_kv_indices_buf),
                           ctx.out_pages if decode else ctx.pages, ctx.slots if decode else ctx.seq_slots,
-                          row_seq if decode else row_seq // steps, (ctx.positions + 1).to(torch.int32), steps,
+                          (ctx.positions + 1).to(torch.int32), steps,
                           None if decode else ctx.verify_aux_windows[STATE_NAME])
         if ctx.batched:
             starts = ctx.cu_seqlens.tolist()
