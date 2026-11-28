@@ -91,6 +91,18 @@ def cosine(a, b) -> float:
     return torch.nn.functional.cosine_similarity(a.double().flatten(1), b.double().flatten(1), dim=-1).min().item()
 
 
+def paged_pool(counts: list[int], kv_dtype, gen) -> tuple:
+    """A one-layer pool of random keys (scale 1.5) and values, and each sequence's `counts[i]` random pages ->
+    (caches, pages, indptr)."""
+    pool = KvPool(sum(counts) + 64, DEVICE, target=INKLING, layer_ids=[0], dtype=kv_dtype)
+    caches = pool.cache(0)
+    pages = [torch.randperm(pool.num_pages - 1, generator=gen)[:n].add(1).to(torch.int32).to(DEVICE) for n in counts]
+    for cache, scale in zip(caches, (1.5, 1.0)):
+        cache.copy_((torch.randn(cache.shape, generator=gen) * scale).to(kv_dtype))
+    indptr = torch.tensor([0, *torch.tensor(counts).cumsum(0).tolist()], dtype=torch.int32, device=DEVICE)
+    return caches, pages, indptr
+
+
 @pytest.mark.parametrize("index, fp4, message, kv_dtype, steps", [
     (7, True, False, torch.float8_e4m3fn, 1),   # sliding layer, first pass
     (7, True, True, torch.bfloat16, 1),         # sliding layer with messages
@@ -196,11 +208,7 @@ def test_decode_attention_matches_the_reference(steps, lens, local, kv_dtype):
     seen = [torch.arange(n - steps + 1, n + 1) if n > 0 else torch.full((steps,), -n) for n in lens]  # keys each row sees, its own last
     row_len = torch.cat(seen).to(torch.int32).to(DEVICE)
     counts = [int(rows[-1]) for rows in seen]
-    pool = KvPool(sum(counts) + 64, DEVICE, target=INKLING, layer_ids=[0], dtype=kv_dtype)
-    caches = pool.cache(0)
-    pages = [torch.randperm(pool.num_pages - 1, generator=gen)[:n].add(1).to(torch.int32).to(DEVICE) for n in counts]
-    for cache, scale in zip(caches, (1.5, 1.0)):
-        cache.copy_((torch.randn(cache.shape, generator=gen) * scale).to(kv_dtype))
+    caches, pages, indptr = paged_pool(counts, kv_dtype, gen)
     for own, rows in zip(pages, seen):  # the first key outside each row's window (and bias) and the last inside
         edge = own[max(int(rows[0]) - 1 - c.REL_EXTENT, 0):max(int(rows[-1]) - c.REL_EXTENT + 1, 0)].long()
         caches[1][edge] = (caches[1][edge].float() * 16).to(kv_dtype)
@@ -211,7 +219,6 @@ def test_decode_attention_matches_the_reference(steps, lens, local, kv_dtype):
     sink = (torch.randn((rows, heads), generator=gen) + 6).to(DEVICE)  # a share of the softmax like a thousand keys'
     gate_at = heads * (dim + c.D_REL)  # as in the query projection's rows: q | relative states | output gate
     gate = torch.randn((rows, gate_at + heads * dim), generator=gen).to(torch.bfloat16).to(DEVICE)
-    indptr = torch.tensor([0, *torch.tensor(counts).cumsum(0).tolist()], dtype=torch.int32, device=DEVICE)
 
     got = kernels.attention(q, states, proj, sink, caches, indptr, torch.cat(pages), row_len, window, dim ** -0.5, gate, gate_at, steps)
     bias = (states @ proj.float().T).to(torch.bfloat16)  # [rows, heads, extent], by backward distance
@@ -223,7 +230,7 @@ def test_decode_attention_matches_the_reference(steps, lens, local, kv_dtype):
             expected[mine] = attention.relative_attention(q[mine], bias[mine], sink[mine], k, v, row_len[mine].long() - 1, 0, window)
     expected *= torch.sigmoid(gate[:, gate_at:].float()).view(rows, heads, dim)
     live = row_len > 0
-    assert cosine(got[live], expected[live]) > 0.99999  # lowest row: 0.9999982 (the CUDA-core kernel it replaced: 0.9999983)
+    assert cosine(got[live], expected[live]) > 0.99999  # lowest row: 0.9999982
     assert not got[~live].any()
 
 
@@ -235,11 +242,7 @@ def test_drafter_attention_matches_the_reference(lens, local):
     gen = torch.Generator().manual_seed(len(lens) + local)
     steps, heads, dim = 8, c.NUM_ATTENTION_HEADS, c.HEAD_DIM
     window = c.SLIDING_WINDOW + steps if local else None
-    pool = KvPool(sum(lens) + 64, DEVICE, target=INKLING, layer_ids=[0], dtype=torch.bfloat16)
-    caches = pool.cache(0)
-    pages = [torch.randperm(pool.num_pages - 1, generator=gen)[:n].add(1).to(torch.int32).to(DEVICE) for n in lens]
-    for cache, scale in zip(caches, (1.5, 1.0)):
-        cache.copy_((torch.randn(cache.shape, generator=gen) * scale).to(torch.bfloat16))
+    caches, pages, indptr = paged_pool(lens, torch.bfloat16, gen)
     if local:
         for own, n in zip(pages, lens):  # the first key outside the window and the last inside
             edge = own[max(n - window - 1, 0):max(n - window + 1, 0)].long()
@@ -248,7 +251,6 @@ def test_drafter_attention_matches_the_reference(lens, local):
     seen = torch.tensor(lens, dtype=torch.int32).repeat_interleave(steps).to(DEVICE)
     q = (torch.randn((rows, heads, dim), generator=gen) * 0.5).to(torch.bfloat16).to(DEVICE)
     no_sink = torch.full((rows, heads), -1e30, device=DEVICE)
-    indptr = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32, device=DEVICE)
 
     got = kernels.attention(q, None, None, no_sink, caches, indptr, torch.cat(pages), seen, window, dim ** -0.5, steps=steps)
     expected = torch.empty(q.shape, dtype=torch.float32, device=DEVICE)

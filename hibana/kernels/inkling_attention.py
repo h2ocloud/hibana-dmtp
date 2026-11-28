@@ -12,13 +12,7 @@ table), rounded to BF16 (as prefill rounds it). A full layer's verification runs
 the first row: no bias, no mask) as a separate launch compiled without the bias code, so the long stream keeps the
 lean kernel's registers and pipeline stages. A second kernel joins the splits with each row's sink and the output
 gate; a call of one launch and one split (16 sequences and more of a sliding layer or of one-row decode) writes its
-output from the scoring kernel.
-
-Cold caches, a GB10, FP8 pool, one visit (prep + attention), us, against the CUDA-core kernel this replaces (FP32
-FMAs, a cost that grew with the rows): one sequence of eight rows over a 1,501-key sliding layer 45.9 -> 28.7, over
-32,005 keys of a full layer 821 -> 328; sixteen sequences of eight rows, sliding, 497 -> 227; one row, sliding, 30.6
--> 26.5; eight sequences of eight rows over 16,384 keys of a full layer 3,114 -> 1,230 (reading their K/V once at 240
-GB/s: 1,119).
+output from the scoring kernel. Its timings are in docs/inkling.md.
 """
 
 from __future__ import annotations
@@ -30,6 +24,7 @@ import triton.language as tl
 from hibana.kernels.inkling_prefill import _fp8_rows, _sigmoid
 
 MAX_STEPS = 21  # rows a sequence a program holds: 64 packed rows of three query heads
+LOG2E = tl.constexpr(1.4426950408889634)  # scores in log2 units: exp2 instead of exp
 
 
 @triton.jit
@@ -38,7 +33,6 @@ def _block(q, m_i, l_i, acc, K, V, Proj, states, RowLen, seq, steps, Index, n, h
            NEAR: tl.constexpr, STEPS: tl.constexpr, BIAS: tl.constexpr):
     """Key block n (keys below `hi`) through the online softmax, scores in log2 units. Far (NEAR False): every key
     visible to every row and at least E behind it, so no mask and no bias. BIAS False (the drafter): masked, no bias."""
-    LOG2E: tl.constexpr = 1.4426950408889634
     offs = tl.arange(0, D)
     keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
     key_valid = keys < hi
@@ -90,7 +84,6 @@ def _attention_split(Q, K, V, States, Proj, Indptr, Indices, RowLen, Part, Stat,
     far/near boundary is a multiple of FAR_N, the larger of the two launches' blocks. FINAL (one split in all): the
     program joins the sink, gates and writes BF16 rows itself; otherwise its split's weighted values go to `Part` and
     their maximum and weight sum to `Stat`, at split `split_off + split` of the call's `total_splits`."""
-    LOG2E: tl.constexpr = 1.4426950408889634
     seq = tl.program_id(0)
     kv_head = tl.program_id(1)
     split = tl.program_id(2)
@@ -161,7 +154,6 @@ def _attention_split(Q, K, V, States, Proj, Indptr, Indices, RowLen, Part, Stat,
 def _attention_merge(Part, Stat, Sink, Gate, Out, gate_stride, gate_at, SPLITS: tl.constexpr, SPLITS_P2: tl.constexpr,
                      D: tl.constexpr, H: tl.constexpr, GATED: tl.constexpr):
     """grid (rows * heads): join a (row, head)'s splits and its sink logit (whose share is dropped), then the gate."""
-    LOG2E: tl.constexpr = 1.4426950408889634
     rh = tl.program_id(0).to(tl.int64)
     s = tl.arange(0, SPLITS_P2)
     live = s < SPLITS

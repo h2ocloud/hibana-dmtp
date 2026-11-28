@@ -96,10 +96,10 @@ program (up to 21, three query heads each) and scores a share of its keys throug
 online softmax, the relative bias computed inside from the rows' states and the projection rows of their distances,
 so a verification reads its keys once however many drafts it holds. A full layer's keys 1,024 or more behind the
 first row run as a second launch compiled without the bias; a merge kernel joins the splits with the sink and the
-output gate. Cold, one visit (`prep` and attention, FP8 pool), against the CUDA-core kernel it replaced: eight rows of
-one request over 32,005 keys of a full-attention layer 328 us against 821, over a 1,501-key sliding window 28.7
-against 45.9; one row over the sliding window 26.5 against 30.6; eight rows of each of 16 requests, sliding, 227
-against 497. The DSpark drafter's block attention is the same kernel without the bias.
+output gate. Cold, one visit (`prep` and attention, FP8 pool): one row over a 1,501-key sliding window 26.5 us,
+eight rows 28.7; eight rows of each of 16 requests, sliding, 227; eight rows of one request over 32,005 keys of a
+full-attention layer 328; eight of each of eight requests over 16,384 keys 1,230, where reading their K/V once at
+240 GB/s takes 1,119. The DSpark drafter's block attention is the same kernel without the bias.
 
 The decode kernels are bound by memory traffic: one block draws about 5 GB/s of cold weights on a GB10, so every
 kernel that reads more than a few tens of KB spreads over many blocks; a plain streaming read reaches about 240 GB/s,
