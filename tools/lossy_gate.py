@@ -194,7 +194,8 @@ SERVER_ONLY = ("HIBANA_MAX_BATCH", "HIBANA_SPEC_DEPTHS", "HIBANA_TRACES", "HIBAN
 
 def arm_plan(s: launch.Settings) -> dict:
     """What the arm runs: its engine environment and the executor built as `hibana engine` builds it (the gate does not
-    fetch 3-bit checkpoints: an arm serves what <target>-current holds)."""
+    fetch 3-bit checkpoints: an arm serves what <target>-current holds, and a profile that needs one stops without it, as
+    `hibana serve` does)."""
     w3 = preflight.ensure_w3(s, fetch=False)
     cenv = {k: v for k, v in s.engine_env(w3).items() if k not in SERVER_ONLY}
     alone = [d for d in s.get("HIBANA_SPEC_DEPTHS", "").split(",") if d.split(":")[0] == "1"]

@@ -32,7 +32,8 @@ SERVE_HINT = "hibana serve " + ", ".join(SERVED[:-1]) + " or " + SERVED[-1]  # w
 # knows of it: `recurrence` (`Target.recurrence`, the formats of SSM_STATES; default gdn), `w3_missing` (the warning
 # when the 3-bit profiles serve without a calibrated checkpoint: what they serve instead; none for a target that
 # publishes no copies, as Bolt, whose own calibration is optional), `w3_calibrated_only` (no nearest-rounded copies then),
-# `w3_required` (no fallback: the 3-bit profiles refuse to start without one) and `fp8_kv_only` (its attention writes
+# `w3_required` (no fallback: the 3-bit profiles refuse to start without one; `w3_fallback`, the setting that asks for the
+# target's fallback on purpose, is named in the refusal) and `fp8_kv_only` (its attention writes
 # the FP8 pool only).
 TARGET_SETTINGS = {
     "qwen38": {"HIBANA_SERVICE": "hibana-qwen38", "HIBANA_PORT": "30001", "HIBANA_PROPOSER": "dflash2", "HIBANA_SPEC": "15",
@@ -41,7 +42,12 @@ TARGET_SETTINGS = {
     "flashnext": {"HIBANA_SERVICE": "hibana-flashnext", "HIBANA_PORT": "30004", "HIBANA_PROPOSER": "mtp",
                   "HIBANA_VERIFY_STATE": "reconstruct", "HIBANA_DRAFT_PRECISION": "fp8", "HIBANA_DRAFT": "pinned",
                   "HIBANA_DRAFT_HEAD": "w2", "HIBANA_FLASHNEXT_TRUNK": "fp8", "w3_calibrated_only": True,
-                  "w3_missing": "serving the FP8 trunk, about 24% slower single-stream than {profile} with it"},
+                  # without the copies `fast` would serve another model: FP8 trunk and NVFP4 experts, about 24% slower
+                  # single-stream, a path its measurements never covered (its expert budget returned NaN there until
+                  # route_budget's distinct fill); serving it takes asking for it
+                  "w3_required": True,
+                  "w3_fallback": "HIBANA_W3_DECODE=0 to serve the FP8 trunk with the checkpoint's NVFP4 experts instead "
+                                 "(about 24% slower single-stream)"},
     # its own MTP head (the depth is the profile's), one Spark only; the draft steps read a 2-bit copy of the FP8
     # lm_head, its top 16 rescored by the FP8 rows (lossless: acceptance checks every draft against the target)
     # Both Nemotron checkpoints serve their vision encoder (image input; HIBANA_VISION=0 leaves its 1.7 GiB to the pools)

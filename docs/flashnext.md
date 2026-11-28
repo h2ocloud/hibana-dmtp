@@ -21,7 +21,9 @@ checkpoint carries them, as the pinned one does: GPTQ-calibrated on routed activ
 in decode and prefill, and the only resident expert copy (46.1 GiB instead of 63.3; 53 GiB of weights in all). On two
 Sparks each rank holds half of them, whole experts ([tensor parallel](tensor-parallel.md#flash-next)). In `exact` (no
 3-bit copies), without a W3 checkpoint or its expert entries, or with `HIBANA_FLASHNEXT_EXPERTS=nvfp4`, the experts
-are the checkpoint's NVFP4 through FlashInfer's `cutlass_fused_moe` ([calibration](w3-calibration.md)). The PLE table
+are the checkpoint's NVFP4 through FlashInfer's `cutlass_fused_moe` ([calibration](w3-calibration.md)). `fast` and
+`throughput` do not start without the W3 checkpoint unless `HIBANA_W3_DECODE=0` asks for that fallback (FP8 trunk, NVFP4
+experts, about 24% slower single-stream). The PLE table
 stays on the NVMe as memory maps; on two Sparks each rank keeps its half of the heads in device memory. On one Spark a
 prompt's first prefill chunk starts reading the rows of the rest of the prompt into the page cache in the background
 (`PleTable.prefetch`), so its later chunks do not wait on the NVMe.
