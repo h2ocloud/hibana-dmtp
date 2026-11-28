@@ -129,12 +129,15 @@ def test_graph_replay(rows, steps):
 def test_repeated_slots_name_distinct_experts_of_the_set():
     """`repeat` fills a row's leftover slots with experts of the set the row does not name (at weight 0): no (token,
     expert) pair twice, which FlashInfer's NVFP4 MoE got wrong inside Flash-Next's selecting verify graph (NaN rows),
-    and no expert the call would not read anyway."""
+    and no expert the call would not read anyway; padded rows (slot 0) too, at weight 0."""
     g = torch.Generator().manual_seed(5)
-    for rows, budget in ((5, 16), (9, 16), (16, 64), (64, 64)):
+    slots = torch.tensor([3, 0, 5, 0], dtype=torch.int32).cuda()  # requests 1 and 3 padded, 2 rows each
+    cases = [(rows, 3, budget, None, 1, 0) for rows, budget in ((5, 16), (9, 16), (16, 64), (64, 64))]
+    cases += [(8, 4, 64, slots, 2, 12), (8, 4, 16, slots, 2, 0)]
+    for rows, keep, budget, sl, steps, per in cases:
         lg = router_logits(rows, rows).cuda() + torch.randn(rows, E, generator=g).cuda().bfloat16()
-        plain = fk.route_budget(lg, K, 3, budget)[0]
-        ids, w = fk.route_budget(lg, K, 3, budget, repeat=True)
+        plain = fk.route_budget(lg, K, keep, budget, sl, steps, per_request=per)[0]
+        ids, w = fk.route_budget(lg, K, keep, budget, sl, steps, repeat=True, per_request=per)
         read = set(plain[plain < E].tolist())
         assert any((plain == E).any(1).tolist()), (rows, budget)  # some row has leftover slots
         for r in range(rows):
