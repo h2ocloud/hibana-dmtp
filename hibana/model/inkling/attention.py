@@ -18,9 +18,7 @@ from dataclasses import dataclass
 
 import torch
 
-from hibana.kernels import inkling as kernels
-from hibana.kernels import inkling_attention
-from hibana.kernels import inkling_prefill as prefill
+from hibana.kernels import inkling as kernels, inkling_attention, inkling_prefill as prefill
 from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.inkling import config as c
 
