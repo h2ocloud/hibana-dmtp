@@ -87,9 +87,9 @@ PyTorch operators:
   values written to their page), the attention over the pages the engine planned (`kernels/inkling_attention.py`,
   below), `conv`, `route` and the experts on the checkpoint's packed NVFP4 (layers 0-19) and MXFP8 (layers 20-23)
   tensors: the tensor cores' block-scaled product a (row, expert) pair at a time (`pair_mm`), the activation in the
-  up projection's epilogue, and above 24 rows the pairs sorted by expert on the GPU as prefill's are. A verified row's convolutions read
-  its request's earlier rows, the stored windows stay as they are, and the window after each row is kept for the
-  commit (`HIBANA_VERIFY_STATE=snapshots`: there is no recurrent state to reconstruct).
+  up projection's epilogue, and above 24 rows the pairs sorted by expert on the GPU as prefill's are. A verified
+  row's convolutions read its request's earlier rows, the stored windows stay as they are, and the window after each
+  row is kept for the commit (`HIBANA_VERIFY_STATE=snapshots`: there is no recurrent state to reconstruct).
 
 Decode and verification attention (`kernels/inkling_attention.py`, Triton) holds all of a request's rows in one
 program (up to 21, three query heads each) and scores a share of its keys through two tensor-core products with an

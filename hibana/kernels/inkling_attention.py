@@ -54,11 +54,12 @@ def _block(q, m_i, l_i, acc, K, V, Proj, states, RowLen, seq, steps, Index, n, h
         if WINDOW > 0:
             visible &= behind < WINDOW
         if BIAS:
-            # token t's three rows see key j at distance pos_t - j: one K = 16 product a token, its states masked to its rows
+            # token t's three rows see key j at distance pos_t - j: one K = 16 product a token, its states masked to its
+            # rows; the distance from each token's own position, not the first row's plus t
             bias = tl.zeros(s.shape, tl.float32)
             r = tl.arange(0, s.shape[0])
             for t in tl.static_range(STEPS):
-                dist = tl.load(RowLen + seq * steps + t) - 1 - keys  # from each token's own position, not the first row's plus t
+                dist = tl.load(RowLen + seq * steps + t) - 1 - keys
                 p = tl.load(Proj + dist[:, None] * 16 + tl.arange(0, 16)[None, :], mask=((dist >= 0) & (dist < E))[:, None], other=0.0)
                 a = tl.where((r // G == t)[:, None], states, 0.0).to(tl.bfloat16)
                 bias = tl.dot(a, tl.trans(p), bias)
@@ -200,10 +201,11 @@ def attention(q: torch.Tensor, states: torch.Tensor | None, proj: torch.Tensor |
               gate: torch.Tensor | None = None, gate_offset: int = 0, steps: int = 1) -> torch.Tensor:
     """q [R, heads, 128] BF16; states [R, heads, 16] FP32 (BF16-valued, prep's `rel`) and proj [extent, 16] BF16 give
     the bias (both None: none, the DSpark drafter's attention); sink [R, heads] FP32; caches the [pages, 1, kv_heads,
-    128] E4M3 or BF16 pool; indptr, indices int32, each sequence's pages by position; row r sees the first row_len[r] (int32) keys
-    of its sequence (its own last), the last `window` in a sliding layer; with `gate` (BF16 rows), the output times
-    sigmoid(gate[:, gate_offset + head * 128 + d]). Rows come `steps` (<= MAX_STEPS) to a sequence, at consecutive
-    positions (the first sees the fewest keys, the last the most). -> [R, heads, 128] BF16."""
+    128] E4M3 or BF16 pool; indptr, indices int32, each sequence's pages by position; row r sees the first row_len[r]
+    (int32) keys of its sequence (its own last), the last `window` in a sliding layer; with `gate` (BF16 rows), the
+    output times sigmoid(gate[:, gate_offset + head * 128 + d]). Rows come `steps` (<= MAX_STEPS) to a sequence, the
+    first seeing the fewest keys and the last the most (verification: consecutive positions; the drafter: all equal).
+    -> [R, heads, 128] BF16."""
     rows, heads, dim = q.shape
     k_pool, v_pool = caches
     kv_heads = k_pool.shape[-2]

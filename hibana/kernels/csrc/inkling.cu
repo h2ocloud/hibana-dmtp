@@ -403,7 +403,7 @@ constexpr int kPrepThreads = 1024;
 //   pq [rows, >= 2 heads*128 + heads*d_rel + heads] BF16 = q | relative states | output gate | sink
 //   pk, pv [rows, kv (+ kv_heads * 4 dynamic taps)] BF16
 //   q = clip(pq_q * q_scale) (* tau);  rel = clip(pq_r * r_scale) (* tau) rounded to BF16 (FP32 [rows, heads, d_rel]:
-//   the attention kernel multiplies it by the bias projection for the keys it reads);  sink FP32
+//   decode's attention, `inkling_attention.py`, multiplies it by the bias projection for the keys it reads);  sink FP32
 //   k = clip(BF16((conv(pk) + pk) / n)),  v = rms(BF16((conv(pv) + pv) / n)), written to page `pages[row]` of the pools
 //   (n = sqrt(5), sqrt(9) for full)
 //   taps: [kv, 4] the current token last (sliding), or [kv, 4] by backward distance plus the row's dynamic taps (full)
