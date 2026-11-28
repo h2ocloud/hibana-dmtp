@@ -124,7 +124,6 @@ class InklingDraft:
             rows = batch * self.block
             self._fixed[batch] = {
                 "offsets": torch.arange(self.block, device=self.device),
-                "row_seq": torch.arange(rows, dtype=torch.int32, device=self.device) // self.block,
                 "no_sink": torch.full((rows, self.heads), -1e30, dtype=torch.float32, device=self.device),
                 "masks": self.mask.expand(batch, self.block, -1).contiguous(),
             }
@@ -153,7 +152,7 @@ class InklingDraft:
             q = draft_kernels.norm_rotate(qkv, 0, self.heads, block_w["q_norm"], row_positions, self.cos, self.sin, self.eps)
             draft_kernels.norm_rotate(qkv, q_size, self.kv_heads, block_w["k_norm"], row_positions, self.cos, self.sin, self.eps,
                                       values=(qkv, q_size + kv_size), caches=(keys, values), pages=flat_pages)
-            attn = kernels.attention(q, None, fixed["no_sink"], (keys, values), indptr, indices, fixed["row_seq"], seen,
+            attn = kernels.attention(q, None, None, fixed["no_sink"], (keys, values), indptr, indices, seen,
                                      self.window + block if self.local[i] else None, self.head_dim ** -0.5, steps=block)
             draft_kernels.linear(attn.view(rows, q_size), block_w["o"], residual=residual)
             h = self.rms(residual, block_w["post_norm"])

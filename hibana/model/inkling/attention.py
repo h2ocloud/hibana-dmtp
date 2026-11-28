@@ -81,11 +81,10 @@ class Layout:
     state: torch.Tensor | None  # [slots, visits, CONV_KERNEL - 1, CONV_WIDTH] BF16, oldest row first; None without a pool
     checkpoints: list[tuple[int, int, int]]  # (sequence, position, slot): windows to store inside this forward
     # decode and verification: each sequence's planned pages (int32 index pointers and page ids, its rows' own last),
-    # the rows' own pages, the sequences' state slots, and each row's sequence and visible keys (all int32)
+    # the rows' own pages, the sequences' state slots, and each row's visible keys (all int32)
     index: tuple[torch.Tensor, torch.Tensor] | None = None
     out_pages: torch.Tensor | None = None
     rows: torch.Tensor | None = None
-    row_seq: torch.Tensor | None = None
     row_len: torch.Tensor | None = None
     steps: int = 1  # rows a sequence: 1 in decode, the pending token and its drafts in verification
     windows: torch.Tensor | None = None  # verification: [sequences, steps, visits, 3, width], the windows after each row
@@ -251,7 +250,7 @@ class Attention:
                                     positions, layout.state, layout.rows, visit, caches, layout.out_pages, not self.local,
                                     c.LOG_SCALING_FLOOR, c.LOG_SCALING_ALPHA, c.QK_CLIP, c.REL_CLIP, layout.windows, layout.steps)
         indptr, indices = layout.index
-        attn = kernels.attention(q, (rel, self.rel_proj_t), sink, caches, indptr, indices, layout.row_seq, layout.row_len,
+        attn = kernels.attention(q, rel, self.rel_proj_t, sink, caches, indptr, indices, layout.row_len,
                                  None if not self.local else c.SLIDING_WINDOW, c.HEAD_DIM ** -0.5, pq, self.q_size + self.r_size, layout.steps)
         return project(self.wo, attn.view(t, self.q_size))
 

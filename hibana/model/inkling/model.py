@@ -44,7 +44,7 @@ def attn_res(blocks: list[torch.Tensor], partial: torch.Tensor, query: torch.Ten
 
 # The sources whose arithmetic writes what the SSD tier stores (K/V, convolution windows, the drafter's context)
 KERNEL_SOURCES = tuple(Path(kernels.__file__).parent / name for name in
-                       ("csrc/inkling.cu", "inkling.py", "inkling_prefill.py", "inkling_dspark.py"))
+                       ("csrc/inkling.cu", "inkling.py", "inkling_attention.py", "inkling_prefill.py", "inkling_dspark.py"))
 
 
 def arithmetic_identity(cfg) -> dict:
@@ -298,10 +298,9 @@ class Inkling:
             decode = ctx.mode == "decode"
             wrapper = ctx.decode_wrapper if decode else ctx.paged_prefill_wrapper
             steps = 1 if decode else ctx.verify_steps
-            row_seq = torch.arange(rows, dtype=torch.int32, device=self.device)
             return Layout([], state, [], (wrapper._paged_kv_indptr_buf, wrapper._paged_kv_indices_buf),
                           ctx.out_pages if decode else ctx.pages, ctx.slots if decode else ctx.seq_slots,
-                          row_seq if decode else row_seq // steps, (ctx.positions + 1).to(torch.int32), steps,
+                          (ctx.positions + 1).to(torch.int32), steps,
                           None if decode else ctx.verify_aux_windows[STATE_NAME])
         if ctx.batched:
             starts = ctx.cu_seqlens.tolist()

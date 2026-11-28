@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from hibana.cache.kv_pool import KvPool
+from hibana.kernels import inkling as kernels
 from hibana.model.inkling import attention, config as c
 from hibana.model.inkling.attention import Layout, Sequence, rms
 from hibana.model.inkling.model import Layer, attn_res, decode_visit, prefill_visit
@@ -90,6 +91,18 @@ def cosine(a, b) -> float:
     return torch.nn.functional.cosine_similarity(a.double().flatten(1), b.double().flatten(1), dim=-1).min().item()
 
 
+def paged_pool(counts: list[int], kv_dtype, gen) -> tuple:
+    """A one-layer pool of random keys (scale 1.5) and values, and each sequence's `counts[i]` random pages ->
+    (caches, pages, indptr)."""
+    pool = KvPool(sum(counts) + 64, DEVICE, target=INKLING, layer_ids=[0], dtype=kv_dtype)
+    caches = pool.cache(0)
+    pages = [torch.randperm(pool.num_pages - 1, generator=gen)[:n].add(1).to(torch.int32).to(DEVICE) for n in counts]
+    for cache, scale in zip(caches, (1.5, 1.0)):
+        cache.copy_((torch.randn(cache.shape, generator=gen) * scale).to(kv_dtype))
+    indptr = torch.tensor([0, *torch.tensor(counts).cumsum(0).tolist()], dtype=torch.int32, device=DEVICE)
+    return caches, pages, indptr
+
+
 @pytest.mark.parametrize("index, fp4, message, kv_dtype, steps", [
     (7, True, False, torch.float8_e4m3fn, 1),   # sliding layer, first pass
     (7, True, True, torch.bfloat16, 1),         # sliding layer with messages
@@ -156,8 +169,8 @@ def test_kernel_visit_matches_the_reference_layer(index, fp4, message, kv_dtype,
     indptr = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32, device=DEVICE)
     windows = None if steps == 1 else torch.zeros((seqs, steps + 1, *state.shape[1:]), dtype=state.dtype, device=DEVICE)
     before = state.clone()
-    layout = Layout([], state, [], (indptr, torch.cat(pages)), own.to(torch.int32), slots,
-                    torch.arange(rows, dtype=torch.int32, device=DEVICE) // steps, (positions + 1).to(torch.int32), steps, windows)
+    layout = Layout([], state, [], (indptr, torch.cat(pages)), own.to(torch.int32), slots, (positions + 1).to(torch.int32), steps,
+                    windows)
     got = decode_visit(layer, hidden, states, count, (sources, queries) if message else None, positions, layout, visit, pool)
 
     assert cosine(got, expected) > 0.999  # the experts quantize their inputs: a rounding apart upstream is a code apart there
@@ -174,6 +187,79 @@ def test_kernel_visit_matches_the_reference_layer(index, fp4, message, kv_dtype,
     assert cosine(after.float(), ref_state[used, visit].float()) > 0.9999
     if layer.boundary:  # the block the layer opened: rms of its input
         assert cosine(states[:, count], rms(hidden)) > 0.999999
+
+
+@pytest.mark.parametrize("steps, lens, local, kv_dtype", [
+    (1, [1, 700, 1500, 0], True, torch.float8_e4m3fn),      # decode: a first token, inside the window, past it, an idle sequence
+    (1, [3000, 1, 1030], False, torch.bfloat16),           # decode on a full layer: keys with and without the bias in one launch
+    (4, [700, 2498, 0, 1500], True, torch.float8_e4m3fn),   # verification: four rows a sequence, splits joined by the merge kernel
+    (8, [5000, -1, 2049], False, torch.float8_e4m3fn),      # eight rows on a full layer: a far and a near launch; a padded sequence
+    (8, [1508] * 16, True, torch.bfloat16),                # 16 sequences: one split, the scoring kernel writes the output
+    (4, [3000] * 16, False, torch.float8_e4m3fn),           # 16 sequences on a full layer: one far and one near split each
+])
+def test_decode_attention_matches_the_reference(steps, lens, local, kv_dtype):
+    """`kernels.attention` (`inkling_attention`) against `relative_attention` in PyTorch operators, on random rows,
+    pools and page lists with the output gate on. A sequence of length n has its `steps` rows at positions n - steps ..
+    n - 1; 0 is an idle one (its rows see no key and give zeros) and -1 one a graph pads its bucket with (every row at
+    position 0). The keys at each row's window and bias edge carry 16-fold values: a split, far/near or window boundary
+    a key off, a bias row a distance off or a token's states on another token's rows would still give plausible rows."""
+    gen = torch.Generator().manual_seed(steps + len(lens))
+    heads, dim, window = c.NUM_ATTENTION_HEADS, c.HEAD_DIM, c.SLIDING_WINDOW if local else None
+    seen = [torch.arange(n - steps + 1, n + 1) if n > 0 else torch.full((steps,), -n) for n in lens]  # keys each row sees, its own last
+    row_len = torch.cat(seen).to(torch.int32).to(DEVICE)
+    counts = [int(rows[-1]) for rows in seen]
+    caches, pages, indptr = paged_pool(counts, kv_dtype, gen)
+    for own, rows in zip(pages, seen):  # the first key outside each row's window (and bias) and the last inside
+        edge = own[max(int(rows[0]) - 1 - c.REL_EXTENT, 0):max(int(rows[-1]) - c.REL_EXTENT + 1, 0)].long()
+        caches[1][edge] = (caches[1][edge].float() * 16).to(kv_dtype)
+    rows = len(lens) * steps
+    q = (torch.randn((rows, heads, dim), generator=gen) * 0.5).to(torch.bfloat16).to(DEVICE)
+    states = torch.randn((rows, heads, c.D_REL), generator=gen).to(torch.bfloat16).float().to(DEVICE)
+    proj = (torch.randn((c.REL_EXTENT, c.D_REL), generator=gen) * 0.3).to(torch.bfloat16).to(DEVICE)
+    sink = (torch.randn((rows, heads), generator=gen) + 6).to(DEVICE)  # a share of the softmax like a thousand keys'
+    gate_at = heads * (dim + c.D_REL)  # as in the query projection's rows: q | relative states | output gate
+    gate = torch.randn((rows, gate_at + heads * dim), generator=gen).to(torch.bfloat16).to(DEVICE)
+
+    got = kernels.attention(q, states, proj, sink, caches, indptr, torch.cat(pages), row_len, window, dim ** -0.5, gate, gate_at, steps)
+    bias = (states @ proj.float().T).to(torch.bfloat16)  # [rows, heads, extent], by backward distance
+    expected = torch.zeros(q.shape, dtype=torch.float32, device=DEVICE)
+    for i, (own, n) in enumerate(zip(pages, counts)):
+        mine = slice(i * steps, (i + 1) * steps)
+        if n:
+            k, v = (cache[own.long(), 0].float() for cache in caches)
+            expected[mine] = attention.relative_attention(q[mine], bias[mine], sink[mine], k, v, row_len[mine].long() - 1, 0, window)
+    expected *= torch.sigmoid(gate[:, gate_at:].float()).view(rows, heads, dim)
+    live = row_len > 0
+    assert cosine(got[live], expected[live]) > 0.99999  # lowest row: 0.9999982
+    assert not got[~live].any()
+
+
+@pytest.mark.parametrize("lens, local", [([1500, 40, 3000], True), ([5000, 9, 1100], False)])
+def test_drafter_attention_matches_the_reference(lens, local):
+    """The DSpark drafter's block attention: no bias, no sink, no gate, every row of a block seeing its context and
+    the whole block (the sliding layers' window widened by the block), on a BF16 pool; against `relative_attention`
+    with a zero bias. Keys at the window's edge carry 16-fold values."""
+    gen = torch.Generator().manual_seed(len(lens) + local)
+    steps, heads, dim = 8, c.NUM_ATTENTION_HEADS, c.HEAD_DIM
+    window = c.SLIDING_WINDOW + steps if local else None
+    caches, pages, indptr = paged_pool(lens, torch.bfloat16, gen)
+    if local:
+        for own, n in zip(pages, lens):  # the first key outside the window and the last inside
+            edge = own[max(n - window - 1, 0):max(n - window + 1, 0)].long()
+            caches[1][edge] = caches[1][edge] * 16
+    rows = len(lens) * steps
+    seen = torch.tensor(lens, dtype=torch.int32).repeat_interleave(steps).to(DEVICE)
+    q = (torch.randn((rows, heads, dim), generator=gen) * 0.5).to(torch.bfloat16).to(DEVICE)
+    no_sink = torch.full((rows, heads), -1e30, device=DEVICE)
+
+    got = kernels.attention(q, None, None, no_sink, caches, indptr, torch.cat(pages), seen, window, dim ** -0.5, steps=steps)
+    expected = torch.empty(q.shape, dtype=torch.float32, device=DEVICE)
+    zero = torch.zeros((steps, heads, 1), device=DEVICE)
+    for i, (own, n) in enumerate(zip(pages, lens)):
+        mine = slice(i * steps, (i + 1) * steps)
+        k, v = (cache[own.long(), 0].float() for cache in caches)
+        expected[mine] = attention.relative_attention(q[mine], zero, no_sink[mine], k, v, seen[mine].long() - 1, 0, window)
+    assert cosine(got, expected) > 0.99999
 
 
 @pytest.mark.parametrize("rows", [5, 40])
