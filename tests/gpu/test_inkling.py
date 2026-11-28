@@ -196,6 +196,10 @@ def test_kernel_visit_matches_the_reference_layer(index, fp4, message, kv_dtype,
     (8, [5000, -1, 2049], False, torch.float8_e4m3fn),      # eight rows on a full layer: a far and a near launch; a padded sequence
     (8, [1508] * 16, True, torch.bfloat16),                # 16 sequences: one split, the scoring kernel writes the output
     (4, [3000] * 16, False, torch.float8_e4m3fn),           # 16 sequences on a full layer: one far and one near split each
+    (12, [5000, -1, 2049], False, torch.float8_e4m3fn),     # 12 rows (64-row tiles, wide launches): far and near; a padded sequence
+    (16, [20000, 0, 9000, 1100], False, torch.float8_e4m3fn),  # DFlash2's deepest verification on a full layer; an idle sequence
+    (16, [1520] * 16, True, torch.bfloat16),               # 16 rows of 16 sequences, sliding: one split
+    (21, [4000, 1500], False, torch.float8_e4m3fn),         # the most rows a program holds (MAX_STEPS)
 ])
 def test_decode_attention_matches_the_reference(steps, lens, local, kv_dtype):
     """`kernels.attention` (`inkling_attention`) against `relative_attention` in PyTorch operators, on random rows,
