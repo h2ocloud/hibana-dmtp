@@ -1,5 +1,6 @@
-"""Inkling 2's CUDA kernels (`csrc/inkling.cu`), compiled on first use: decode and verification's BF16 and FP8
-projections and the steps between (their attention is `inkling_attention`); `rms` and `combine` serve prefill too.
+"""Inkling 2's decode kernels: the CUDA kernels of `csrc/inkling.cu`, compiled on first use (BF16 and FP8
+projections and the steps between; `rms` and `combine` serve prefill too), and decode and verification's attention,
+the Triton kernel of `inkling_attention`, re-exported here.
 """
 
 from __future__ import annotations
@@ -10,6 +11,8 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
+
+from hibana.kernels.inkling_attention import attention  # noqa: F401 (re-exported: kernels.attention)
 
 _SRC = Path(__file__).resolve().parent / "csrc" / "inkling.cu"
 MOE_ROWS = 64  # calls up to this many rows (decode, verification) route with `route`

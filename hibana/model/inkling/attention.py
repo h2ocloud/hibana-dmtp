@@ -18,7 +18,8 @@ from dataclasses import dataclass
 
 import torch
 
-from hibana.kernels import inkling as kernels, inkling_attention, inkling_prefill as prefill
+from hibana.kernels import inkling as kernels
+from hibana.kernels import inkling_prefill as prefill
 from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.inkling import config as c
 
@@ -249,8 +250,8 @@ class Attention:
                                     positions, layout.state, layout.rows, visit, caches, layout.out_pages, not self.local,
                                     c.LOG_SCALING_FLOOR, c.LOG_SCALING_ALPHA, c.QK_CLIP, c.REL_CLIP, layout.windows, layout.steps)
         indptr, indices = layout.index
-        attn = inkling_attention.attention(q, rel, self.rel_proj_t, sink, caches, indptr, indices, layout.row_len,
-                                           c.SLIDING_WINDOW if self.local else None, c.HEAD_DIM ** -0.5, pq, self.q_size + self.r_size, layout.steps)
+        attn = kernels.attention(q, rel, self.rel_proj_t, sink, caches, indptr, indices, layout.row_len,
+                                 None if not self.local else c.SLIDING_WINDOW, c.HEAD_DIM ** -0.5, pq, self.q_size + self.r_size, layout.steps)
         return project(self.wo, attn.view(t, self.q_size))
 
     def forward(self, xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor, positions: torch.Tensor, layout: Layout,

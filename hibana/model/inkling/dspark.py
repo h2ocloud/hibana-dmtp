@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from hibana.kernels import inkling as kernels, inkling_attention, inkling_dspark as draft_kernels
+from hibana.kernels import inkling as kernels, inkling_dspark as draft_kernels
 from hibana.model.inkling import config as c
 from hibana.model.inkling.attention import project
 from hibana.model.parallel_draft import frequencies
@@ -152,8 +152,8 @@ class InklingDraft:
             q = draft_kernels.norm_rotate(qkv, 0, self.heads, block_w["q_norm"], row_positions, self.cos, self.sin, self.eps)
             draft_kernels.norm_rotate(qkv, q_size, self.kv_heads, block_w["k_norm"], row_positions, self.cos, self.sin, self.eps,
                                       values=(qkv, q_size + kv_size), caches=(keys, values), pages=flat_pages)
-            attn = inkling_attention.attention(q, None, None, fixed["no_sink"], (keys, values), indptr, indices, seen,
-                                               self.window + block if self.local[i] else None, self.head_dim ** -0.5, steps=block)
+            attn = kernels.attention(q, None, None, fixed["no_sink"], (keys, values), indptr, indices, seen,
+                                     self.window + block if self.local[i] else None, self.head_dim ** -0.5, steps=block)
             draft_kernels.linear(attn.view(rows, q_size), block_w["o"], residual=residual)
             h = self.rms(residual, block_w["post_norm"])
             draft_kernels.linear(draft_kernels.linear(h, block_w["gate_up"], swiglu=True), block_w["down"], residual=residual)

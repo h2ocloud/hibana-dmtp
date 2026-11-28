@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from hibana.cache.kv_pool import KvPool
-from hibana.kernels import inkling_attention
+from hibana.kernels import inkling as kernels
 from hibana.model.inkling import attention, config as c
 from hibana.model.inkling.attention import Layout, Sequence, rms
 from hibana.model.inkling.model import Layer, attn_res, decode_visit, prefill_visit
@@ -186,11 +186,11 @@ def test_kernel_visit_matches_the_reference_layer(index, fp4, message, kv_dtype,
     (4, [3000] * 16, False, torch.float8_e4m3fn),           # 16 sequences on a full layer: one far and one near split each
 ])
 def test_decode_attention_matches_the_reference(steps, lens, local, kv_dtype):
-    """`inkling_attention.attention` against `relative_attention` in PyTorch operators, on random rows, pools and page
-    lists with the output gate on. A sequence of length n has its `steps` rows at positions n - steps .. n - 1; 0 is an
-    idle one (its rows see no key and give zeros) and -1 one a graph pads its bucket with (every row at position 0).
-    The keys at each row's window and bias edge carry 16-fold values: a split, far/near or window boundary a key off, a
-    bias row a distance off or a token's states on another token's rows would still give plausible rows."""
+    """`kernels.attention` (`inkling_attention`) against `relative_attention` in PyTorch operators, on random rows,
+    pools and page lists with the output gate on. A sequence of length n has its `steps` rows at positions n - steps ..
+    n - 1; 0 is an idle one (its rows see no key and give zeros) and -1 one a graph pads its bucket with (every row at
+    position 0). The keys at each row's window and bias edge carry 16-fold values: a split, far/near or window boundary
+    a key off, a bias row a distance off or a token's states on another token's rows would still give plausible rows."""
     gen = torch.Generator().manual_seed(steps + len(lens))
     heads, dim, window = c.NUM_ATTENTION_HEADS, c.HEAD_DIM, c.SLIDING_WINDOW if local else None
     seen = [torch.arange(n - steps + 1, n + 1) if n > 0 else torch.full((steps,), -n) for n in lens]  # keys each row sees, its own last
@@ -213,7 +213,7 @@ def test_decode_attention_matches_the_reference(steps, lens, local, kv_dtype):
     gate = torch.randn((rows, gate_at + heads * dim), generator=gen).to(torch.bfloat16).to(DEVICE)
     indptr = torch.tensor([0, *torch.tensor(counts).cumsum(0).tolist()], dtype=torch.int32, device=DEVICE)
 
-    got = inkling_attention.attention(q, states, proj, sink, caches, indptr, torch.cat(pages), row_len, window, dim ** -0.5, gate, gate_at, steps)
+    got = kernels.attention(q, states, proj, sink, caches, indptr, torch.cat(pages), row_len, window, dim ** -0.5, gate, gate_at, steps)
     bias = (states @ proj.float().T).to(torch.bfloat16)  # [rows, heads, extent], by backward distance
     expected = torch.zeros(q.shape, dtype=torch.float32, device=DEVICE)
     for i, (own, n) in enumerate(zip(pages, counts)):
@@ -250,7 +250,7 @@ def test_drafter_attention_matches_the_reference(lens, local):
     no_sink = torch.full((rows, heads), -1e30, device=DEVICE)
     indptr = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32, device=DEVICE)
 
-    got = inkling_attention.attention(q, None, None, no_sink, caches, indptr, torch.cat(pages), seen, window, dim ** -0.5, steps=steps)
+    got = kernels.attention(q, None, None, no_sink, caches, indptr, torch.cat(pages), seen, window, dim ** -0.5, steps=steps)
     expected = torch.empty(q.shape, dtype=torch.float32, device=DEVICE)
     zero = torch.zeros((steps, heads, 1), device=DEVICE)
     for i, (own, n) in enumerate(zip(pages, lens)):
