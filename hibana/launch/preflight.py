@@ -118,8 +118,8 @@ def ensure_w3(s: Settings, log=print, fetch: bool = True) -> Path | None:
 
     HIBANA_W3_CHECKPOINT=auto (the default) serves w3-checkpoints/<target>-current and keeps that link on the
     target's pinned published revision (weights/w3_checkpoint.fetch: a new pin downloads, a local calibration stays
-    with a note; Bolt publishes none, so its link names a local calibration). Without one Flash-Next serves its FP8 trunk and the 27B nearest-rounded copies; Nemotron refuses
-    to start (`w3_required`)."""
+    with a note; Bolt publishes none, so its link names a local calibration). Without one the 27B serves nearest-rounded copies; Flash-Next and Nemotron refuse to start
+    (`w3_required`), Flash-Next naming HIBANA_W3_DECODE=0 for its FP8 trunk on purpose."""
     if s.get("HIBANA_W3_DECODE", "0") != "1":
         return None
     chosen = s.get("HIBANA_W3_CHECKPOINT", "auto")
@@ -141,9 +141,10 @@ def ensure_w3(s: Settings, log=print, fetch: bool = True) -> Path | None:
     if (current / "manifest.json").is_file():
         return current.resolve()
     if TARGET_SETTINGS[s.target].get("w3_required"):
+        fallback = TARGET_SETTINGS[s.target].get("w3_fallback")
         raise PreflightError(f"{s.profile} serves {s.target}'s calibrated 3-bit copies and none is available: fetch them "
                              f"(python -m hibana.weights.w3_checkpoint fetch --target {s.target} --root {s.w3_root}), set "
-                             "HIBANA_W3_CHECKPOINT, or serve --exact")
+                             "HIBANA_W3_CHECKPOINT, " + (f"serve --exact, or set {fallback}" if fallback else "or serve --exact"))
     missing = TARGET_SETTINGS[s.target].get("w3_missing")
     if missing:
         s.warnings.append(f"no calibrated 3-bit checkpoint: {missing.format(profile=s.profile)}; calibrate with "

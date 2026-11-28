@@ -89,9 +89,10 @@ calibration, point the link at its directory or set
 The loader checks the target revision, projection coverage, dimensions, dtypes
 and hashes before graph capture. `/get_server_info` exposes `w3_target_identity`,
 the manifest's SHA256 (nearest rounding reads `nearest:lloyd`). Without a
-checkpoint the 27B packs nearest-rounded copies and Flash-Next serves its FP8
-trunk (its copies are calibrated only); the preflight prints a warning and
-`/get_server_info` reports it as `w3_warning`.
+checkpoint the 27B packs nearest-rounded copies; the preflight prints a warning and
+`/get_server_info` reports it as `w3_warning`. Flash-Next's copies are calibrated
+only: its 3-bit profiles refuse to start without them, and `HIBANA_W3_DECODE=0`
+serves the FP8 trunk with the NVFP4 experts on purpose.
 
 The loader stages each mapped tensor in ordinary CPU storage before copying it to CUDA, which is much faster on
 the GB10 than copying from the memory map.

@@ -41,19 +41,28 @@ def test_arms_resolve_as_hibana_serve_does(clean):
         gate.resolve("qwen38", "turbo", {})
 
 
+def w3_current(results, target="flashnext"):
+    """A completed <target>-current checkpoint link, as a fetch leaves it."""
+    ck = results / "w3-checkpoints" / f"{target}-current"
+    ck.mkdir(parents=True)
+    (ck / "manifest.json").write_text("{}")
+    return ck
+
+
 def test_batch_settings_stay_out_of_the_in_process_arm(clean):
+    w3_current(clean)
     plan = gate.arm_plan(gate.resolve("flashnext", "throughput", {}))
     assert plan["env"]["HIBANA_DEVICE_ACCEPT"] == "1"
     assert "HIBANA_MAX_BATCH" not in plan["env"] and "HIBANA_SPEC_DEPTHS" not in plan["env"] and "HIBANA_SSD_DIR" not in plan["env"]
 
 
 def test_the_3bit_checkpoint_is_what_current_holds(clean):
-    fast = gate.arm_plan(gate.resolve("flashnext", "fast", {}))
-    # without flashnext-current: Flash-Next's copies are calibrated only, so the trunk stays FP8 (the gate does not fetch)
-    assert fast["env"]["HIBANA_W3_DECODE"] == "0" and "HIBANA_W3_CHECKPOINT" not in fast["env"]
-    ck = clean / "w3-checkpoints" / "flashnext-current"
-    ck.mkdir(parents=True)
-    (ck / "manifest.json").write_text("{}")
+    # without flashnext-current the 3-bit profiles stop (the gate does not fetch); HIBANA_W3_DECODE=0 asks for the FP8 trunk
+    with pytest.raises(gate.preflight.PreflightError, match="HIBANA_W3_DECODE=0"):
+        gate.arm_plan(gate.resolve("flashnext", "fast", {}))
+    fp8 = gate.arm_plan(gate.resolve("flashnext", "fast", {"HIBANA_W3_DECODE": "0"}))
+    assert fp8["env"]["HIBANA_W3_DECODE"] == "0" and "HIBANA_W3_CHECKPOINT" not in fp8["env"]
+    ck = w3_current(clean)
     fast = gate.arm_plan(gate.resolve("flashnext", "fast", {}))
     assert fast["env"]["HIBANA_W3_DECODE"] == "1" and fast["env"]["HIBANA_W3_CHECKPOINT"] == str(ck.resolve())
     assert "HIBANA_W3_CHECKPOINT" not in gate.arm_plan(gate.resolve("flashnext", "fast", {"HIBANA_W3_DECODE": "0"}))["env"]
@@ -68,6 +77,7 @@ def test_overrides_reach_the_in_process_arm(clean):
 
 
 def test_sampled_rule_reaches_the_in_process_arm_as_serve_records_it(clean):
+    w3_current(clean)
     fast = gate.arm_plan(gate.resolve("flashnext", "fast", {}))
     assert fast["env"]["HIBANA_ACCEPT_SOFT"] == "0.5"
     off = gate.arm_plan(gate.resolve("qwen38", "fast", {"HIBANA_DRAFT": "pinned"}))

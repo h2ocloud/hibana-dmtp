@@ -439,3 +439,20 @@ def test_max_queued_validation(env):
     assert resolve({**env, "HIBANA_MAX_QUEUED": "4096"}, "flashnext").get("HIBANA_MAX_QUEUED") == "4096"
     with pytest.raises(ValueError, match="HIBANA_MAX_QUEUED"):
         resolve({**env, "HIBANA_MAX_QUEUED": "-1"}, "flashnext")
+
+
+@pytest.mark.parametrize("profile", ["fast", "throughput"])
+def test_flashnext_3bit_profiles_refuse_to_start_without_the_copies(env, profile):
+    """No calibrated 3-bit checkpoint: Flash-Next's 3-bit profiles stop at the preflight and name the fallback, which
+    serves only when asked for (HIBANA_W3_DECODE=0: the FP8 trunk with the NVFP4 experts)."""
+    from hibana.launch import preflight
+    s = resolve(env, "flashnext", profile)
+    with pytest.raises(preflight.PreflightError, match="HIBANA_W3_DECODE=0"):
+        preflight.ensure_w3(s, fetch=False)
+    s = resolve({**env, "HIBANA_W3_DECODE": "0"}, "flashnext", profile)
+    assert preflight.ensure_w3(s, fetch=False) is None and s.engine_env(None)["HIBANA_W3_DECODE"] == "0"
+    current = s.w3_root / "flashnext-current"
+    current.mkdir(parents=True)
+    (current / "manifest.json").write_text("{}")
+    s = resolve(env, "flashnext", profile)
+    assert preflight.ensure_w3(s, fetch=False) == current.resolve() and not s.warnings
