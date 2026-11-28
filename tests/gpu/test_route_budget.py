@@ -126,9 +126,27 @@ def test_graph_replay(rows, steps):
         assert torch.equal(ids, eager[0]) and torch.equal(w.view(torch.int32), eager[1].view(torch.int32))
 
 
+def test_repeated_slots_name_distinct_experts_of_the_set():
+    """`repeat` fills a row's leftover slots with experts of the set the row does not name (at weight 0): no (token,
+    expert) pair twice, which FlashInfer's NVFP4 MoE got wrong inside Flash-Next's selecting verify graph (NaN rows),
+    and no expert the call would not read anyway."""
+    g = torch.Generator().manual_seed(5)
+    for rows, budget in ((5, 16), (9, 16), (16, 64), (64, 64)):
+        lg = router_logits(rows, rows).cuda() + torch.randn(rows, E, generator=g).cuda().bfloat16()
+        plain = fk.route_budget(lg, K, 3, budget)[0]
+        ids, w = fk.route_budget(lg, K, 3, budget, repeat=True)
+        read = set(plain[plain < E].tolist())
+        assert any((plain == E).any(1).tolist()), (rows, budget)  # some row has leftover slots
+        for r in range(rows):
+            names = ids[r].tolist()
+            assert len(set(names)) == K and set(names) <= read, (rows, budget, r)
+            used = int((plain[r] < E).sum())
+            assert torch.equal(ids[r, :used], plain[r, :used]) and not w[r, used:].any()
+
+
 def test_nvfp4_experts_take_the_selection_through_repeated_slots():
-    """FlashInfer's NVFP4 MoE needs an expert in every slot: a slot repeating the row's top 1 at weight 0 gives the
-    bits of leaving the slot out, so the NVFP4 experts serve the selection unchanged and read only the set."""
+    """FlashInfer's NVFP4 MoE needs an expert in every slot: a slot naming another expert of the set at weight 0 gives
+    the bits of leaving the slot out, so the NVFP4 experts serve the selection unchanged and read only the set."""
     from hibana import target as targets
     from hibana.model.flashnext.linear import TrunkLinear
     from hibana.model.flashnext.moe import MoeLayer

@@ -401,9 +401,27 @@ def _route_pick_kernel(Slots, Cand, P, Set, Ids, W, R, K: tl.constexpr, C: tl.co
     # the slots left over name expert NONE (= E) at weight 0: the w3 kernel reads nothing for them
     q = tl.arange(0, KP)[None, :]
     hole = live[:, None] & (q >= used[:, None]) & (q < K)
-    if REPEAT:  # an expert the call already reads, at weight 0: the row's top 1, a padded row row 0's
+    if REPEAT:  # an expert the call already reads, at weight 0, and not one the row already names
+        # FlashInfer's NVFP4 MoE needs a real expert in every slot, but a (token, expert) pair named twice is not safe:
+        # replayed inside Flash-Next's selecting verify graph it returned NaN for such rows, and 0 x NaN is NaN. Hole h
+        # of a row takes the h-th of the set's first 2K experts the row does not name; where those run out (a set smaller
+        # than 2K), the row's top 1 as before (a padded row: row 0's).
         first = tl.where(real, tl.load(Cand + rows * CP, mask=live, other=0), tl.load(Cand))
-        fill_id = tl.broadcast_to(first[:, None], [RB, KP])
+        e = tl.arange(0, NW * 32)
+        in_set = ((tl.gather(core, e // 32, 0) >> (e % 32)) & 1) != 0
+        rank = tl.cumsum(in_set.to(tl.int32), 0) - 1
+        m = tl.arange(0, 2 * KP)
+        pick = in_set[None, :] & (rank[None, :] == m[:, None])  # [2KP, E]: the set's m-th expert
+        members = tl.sum(tl.where(pick, e[None, :], 0), 1)
+        found = tl.sum(pick.to(tl.int32), 1) > 0
+        named = tl.where(chosen, cand, -1)  # the experts the row names
+        dup = tl.sum((named[:, None, :] == members[None, :, None]).to(tl.int32), 2) > 0  # [RB, 2KP]
+        spare = found[None, :] & ~dup & real[:, None]
+        nth = tl.cumsum(spare.to(tl.int32), 1) - 1  # each spare member's order among the row's spares
+        h = q - used[:, None]  # [RB, KP]: hole index
+        take = spare[:, None, :] & (nth[:, None, :] == h[:, :, None])  # [RB, KP, 2KP]
+        distinct = tl.sum(tl.where(take, members[None, None, :], 0), 2)
+        fill_id = tl.where(tl.sum(take.to(tl.int32), 2) > 0, distinct, first[:, None])
     else:
         fill_id = tl.full([RB, KP], NONE, tl.int32)
     tl.store(Ids + rows[:, None] * K + q, fill_id, mask=hole)
@@ -472,8 +490,9 @@ def route_budget(logits: torch.Tensor, k: int, keep: int, budget: int, slots: to
       - each real row takes its candidates (its ROUTE_CANDIDATES largest logits, largest first, an exact logit tie to
         the lower expert) that are in the set, in rank order, up to k: its top `keep` first.
     Slots left over (all of a padded row's) hold expert id E at weight 0, which the 3-bit experts skip; with `repeat`
-    they name the row's top 1 (a padded row: row 0's) at weight 0, for kernels that need a real expert in every slot
-    (FlashInfer's NVFP4 MoE: the same bits, no further expert read). Row r is real iff slots[r // steps] != 0 (slot 0
+    they name, at weight 0, experts of the set the row does not name (the set's first 2k), else the row's top 1 (a
+    padded row: row 0's), for kernels that need a real expert in every slot (FlashInfer's NVFP4 MoE: no further expert
+    read, and no (token, expert) pair twice). Row r is real iff slots[r // steps] != 0 (slot 0
     is the dummy padded graph rows use); without `slots` every row is. Weights: the fp32 softmax over E at the chosen
     experts, renormalized over them. Four launches, no atomics (the same bits on every run), no host sync:
     graph-capturable."""
