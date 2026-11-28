@@ -43,8 +43,7 @@ TARGET_SETTINGS = {
                   "HIBANA_VERIFY_STATE": "reconstruct", "HIBANA_DRAFT_PRECISION": "fp8", "HIBANA_DRAFT": "pinned",
                   "HIBANA_DRAFT_HEAD": "w2", "HIBANA_FLASHNEXT_TRUNK": "fp8", "w3_calibrated_only": True,
                   # without the copies `fast` would serve another model: FP8 trunk and NVFP4 experts, about 24% slower
-                  # single-stream, a path its measurements never covered (its expert budget returned NaN there until
-                  # route_budget's distinct fill); serving it takes asking for it
+                  # single-stream, a path its measurements never covered; serving it takes asking for it
                   "w3_required": True,
                   "w3_fallback": "HIBANA_W3_DECODE=0 to serve the FP8 trunk with the checkpoint's NVFP4 experts instead "
                                  "(about 24% slower single-stream)"},
