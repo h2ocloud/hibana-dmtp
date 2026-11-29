@@ -348,6 +348,7 @@ def test_verify_costs_are_measured_once_per_identity(tmp_path, monkeypatch):
     assert n == 4 and list(first.values()) == measured
     assert start([]) == (first, 0)  # a restart loads the same numbers and times nothing
     assert start([], ssd_dir="/elsewhere") == (first, 0)  # where files go is not part of the identity
+    assert start([], reasoning_effort="none") == (first, 0)  # nor how requests are rendered
     assert start([70.0] * 4, spec_depths="1:7")[1] == 4  # a setting, a build or a graph shape times again
     build["source"] = "b"
     assert start([70.0] * 4)[1] == 4

@@ -435,6 +435,12 @@ def test_adaptive_verification_for_dflash2_in_throughput(env):
     assert resolve(env, "27b", "throughput", overrides={"HIBANA_SPEC_DEPTHS": "16:4"}).get("HIBANA_SPEC_POLICY") == "budget"
 
 
+def test_reasoning_effort_validation(env):
+    assert resolve({**env, "HIBANA_REASONING_EFFORT": "none"}, "flashnext").engine_env(None)["HIBANA_REASONING_EFFORT"] == "none"
+    with pytest.raises(ValueError, match="HIBANA_REASONING_EFFORT"):
+        resolve({**env, "HIBANA_REASONING_EFFORT": "off"}, "flashnext")
+
+
 def test_max_queued_validation(env):
     assert resolve({**env, "HIBANA_MAX_QUEUED": "4096"}, "flashnext").get("HIBANA_MAX_QUEUED") == "4096"
     with pytest.raises(ValueError, match="HIBANA_MAX_QUEUED"):

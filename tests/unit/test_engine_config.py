@@ -139,6 +139,13 @@ def test_model_alias_reads_the_environment():
     assert EngineConfig.from_env({"HIBANA_MODEL_ALIAS": "qwen3-coder"}).model_alias == "qwen3-coder"
 
 
+def test_reasoning_effort_reads_the_environment():
+    assert EngineConfig.from_env({}).reasoning_effort == ""
+    assert EngineConfig.from_env({"HIBANA_REASONING_EFFORT": "None"}).reasoning_effort == "none"
+    with pytest.raises(ValueError, match="HIBANA_REASONING_EFFORT"):
+        EngineConfig.from_env({"HIBANA_REASONING_EFFORT": "off"})
+
+
 def test_max_queued_reads_the_environment():
     assert EngineConfig.from_env({}).max_queued == 0
     assert EngineConfig.from_env({"HIBANA_MAX_QUEUED": "4096"}).max_queued == 4096
