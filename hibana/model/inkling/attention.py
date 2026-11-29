@@ -24,6 +24,7 @@ from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.inkling import config as c
 
 ATTENTION_BYTES = 1 << 30  # most FP32 logits one attention call materializes (rows are chunked to it)
+W3_ROWS = 128  # decode and verification calls up to this many rows run the 3-bit copies (`kernels.w3.MAX_ROWS`)
 
 
 def rms(x: torch.Tensor, weight: torch.Tensor | None = None, eps: float = c.RMS_NORM_EPS) -> torch.Tensor:
@@ -194,8 +195,9 @@ def relative_attention(q: torch.Tensor, rel: torch.Tensor, sink: torch.Tensor, k
 
 
 class Attention:
-    def __init__(self, w, prefix: str, local: bool, device: torch.device, precision: str):
-        """`precision`: bf16 keeps the checkpoint's projections, fp8 quantizes them at load (`TrunkLinear`)."""
+    def __init__(self, w, prefix: str, local: bool, device: torch.device, precision: str, w3=None):
+        """`precision`: bf16 keeps the checkpoint's projections, fp8 quantizes them at load (`TrunkLinear`). `w3`: the
+        calibrated 3-bit copies (q|k|v|gate, o) that decode calls multiply instead (HIBANA_INKLING_TRUNK=w3)."""
         self.local = local
         get = lambda name: w.get(f"{prefix}.{name}").to(device)  # noqa: E731
         stacked = lambda *names: padded(torch.cat([get(name) for name in names]))  # noqa: E731
@@ -218,6 +220,9 @@ class Attention:
             for lin, view in zip(linears, self.qkv.split([lin.weight.shape[0] for lin in linears])):
                 lin.weight = view
         self.wo = padded_linear(get("wo_ud.weight"), precision)
+        self.w3 = None
+        if w3 is not None:
+            self._attach_w3(*w3, get, precision)
         self.q_scale = get("q_l2_clip.scale").float().view(c.NUM_ATTENTION_HEADS, c.HEAD_DIM).contiguous()
         self.r_scale = get("rel_l2_clip.scale").float().view(c.NUM_ATTENTION_HEADS, c.D_REL).contiguous()
         self.rel_proj = get("rel_logits_proj.proj").contiguous()  # [d_rel, extent]
@@ -230,8 +235,47 @@ class Attention:
             self.k_taps = get("k_sconv.static_w").float().view(c.CONV_KERNEL, c.KV_SIZE).T.reshape(shape).contiguous()
             self.v_taps = get("v_sconv.static_w").float().view(c.CONV_KERNEL, c.KV_SIZE).T.reshape(shape).contiguous()
 
+    def _attach_w3(self, qkvg, o, get, precision: str) -> None:
+        """The 3-bit copies, split at their 32-row tiles: q|gate (the query input's), k, v, and q|k|v|gate whole for
+        visits whose three inputs are one. What they lack (the relative states and sinks, a full layer's convolution
+        taps) stays in small matrices of `precision`."""
+        from dataclasses import replace
+        q, kv = self.q_size, c.KV_SIZE
+
+        def rows(*spans):
+            tiles = torch.cat([torch.arange(a // 32, b // 32, device=qkvg.planes.device) for a, b in spans])
+            index = torch.cat([torch.arange(a, b, device=qkvg.row_scale.device) for a, b in spans])
+            return replace(qkvg, planes=qkvg.planes.view(torch.int32)[tiles].view(torch.uint32).contiguous(),
+                           scales=qkvg.scales[tiles].contiguous(), row_scale=qkvg.row_scale[index].contiguous(),
+                           out_features=int(index.numel()))
+        self.w3 = {"qkvg": qkvg, "qg": rows((0, q), (q + 2 * kv, 2 * q + 2 * kv)), "k": rows((q, q + kv)),
+                   "v": rows((q + kv, q + 2 * kv)), "o": o}
+        self.side = padded_linear(torch.cat([get("wr_du.weight"), get("attn_sink_proj.weight")]), precision)
+        self.taps = None if self.local else tuple(padded_linear(get(f"{s}_sconv.weight_proj"), precision) for s in "kv")
+
+    def _decode_w3(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The query, key and value projections of a decode call on the 3-bit copies, in `query`'s, `wk`'s and `wv`'s
+        output layouts (q | relative states | gate | sinks; a full layer's keys and values with their taps)."""
+        from hibana.kernels.w3 import w3_linear
+        q, kv = self.q_size, c.KV_SIZE
+        xq, xk, xv = x[0], x[x.shape[0] // 2], x[-1]
+        if x.shape[0] == 1:
+            pq, pk, pv, pg = w3_linear(xq, self.w3["qkvg"]).split([q, kv, kv, q], -1)
+        else:
+            pq, pg = w3_linear(xq, self.w3["qg"]).split([q, q], -1)
+            pk, pv = w3_linear(xk, self.w3["k"]), w3_linear(xv, self.w3["v"])
+        side = project(self.side, xq)
+        pq = torch.cat([pq, side[:, :self.r_size], pg, side[:, self.r_size:]], -1)
+        if self.taps is not None:
+            pk, pv = (torch.cat([p, project(taps, xs)], -1) for p, taps, xs in zip((pk, pv), self.taps, (xk, xv)))
+        return pq, pk, pv
+
     @property
     def bytes(self) -> int:
+        """The weights a decode call reads."""
+        if self.w3 is not None:
+            side = (self.side, *(self.taps or ()))
+            return sum(self.w3[k].bytes for k in ("qkvg", "o")) + sum(lin.bytes for lin in side) + self.rel_proj.numel() * 2
         return sum(lin.bytes for lin in (self.query, self.wk, self.wv, self.wo)) + self.rel_proj.numel() * 2
 
     def decode(self, x: torch.Tensor, positions: torch.Tensor, layout: Layout, visit: int, kv_pool) -> torch.Tensor:
@@ -240,7 +284,10 @@ class Attention:
         at position p sees its sequence's first p + 1 keys (`layout.row_len`)."""
         sets, t = x.shape[:2]
         nq, nk = self.query.out_features, self.wk.out_features
-        if t <= kernels.GEMV_ROWS:
+        w3 = self.w3 is not None and t <= W3_ROWS
+        if w3:
+            pq, pk, pv = self._decode_w3(x)
+        elif t <= kernels.GEMV_ROWS:
             p = kernels.gemv(x if sets == 3 else x[0], self.qkv, nq, nq + nk, self.qkv_scales)
             pq, pk, pv = p[:, :nq], p[:, nq:nq + nk], p[:, nq + nk:]
         else:
@@ -252,6 +299,9 @@ class Attention:
         indptr, indices = layout.index
         attn = kernels.attention(q, rel, self.rel_proj_t, sink, caches, indptr, indices, layout.row_len,
                                  None if not self.local else c.SLIDING_WINDOW, c.HEAD_DIM ** -0.5, pq, self.q_size + self.r_size, layout.steps)
+        if w3:
+            from hibana.kernels.w3 import w3_linear
+            return w3_linear(attn.view(t, self.q_size), self.w3["o"])
         return project(self.wo, attn.view(t, self.q_size))
 
     def forward(self, xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor, positions: torch.Tensor, layout: Layout,

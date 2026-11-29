@@ -332,6 +332,36 @@ def test_three_bit_experts_under_sharing():
     assert float((got.float() - expected).norm() / expected.norm()) < 4e-3
 
 
+@pytest.mark.parametrize("index, sets, rows", [(7, 3, 8), (11, 3, 4), (11, 1, 2), (7, 1, 40)])
+def test_three_bit_attention_projections(index, sets, rows):
+    """HIBANA_INKLING_TRUNK=w3's decode projections: the 3-bit q|k|v|gate copy split at its tiles, the FP8 side
+    matrices (relative states and sinks; a full layer's taps), reassembled in `query`'s, `wk`'s and `wv`'s layouts.
+    Against the dequantized copies in FP32 and the side matrices' own products: a wrong tile split or
+    a misplaced segment (prep reads q, rel and sinks at fixed offsets, attention the gate) lands near cosine 0."""
+    from hibana.kernels import w3
+    from hibana.model.inkling.attention import Attention, project
+    w = layer_weights(index)
+    p = f"{c.PREFIX}.layers.{index}.attn"
+    get = lambda name: w[f"{p}.{name}"].to(DEVICE)  # noqa: E731
+    qkvg = w3.pack(torch.cat([get(n) for n in ("wq_du.weight", "wk_dv.weight", "wv_dv.weight", "gate_attn.weight")]).float())
+    o = w3.pack(get("wo_ud.weight").float())
+    attn = Attention(w, p, index in c.LOCAL_LAYERS, DEVICE, "fp8", (qkvg, o))
+    gen = torch.Generator().manual_seed(index + rows)
+    x = torch.randn((sets, rows, H), generator=gen).to(torch.bfloat16).to(DEVICE)
+    pq, pk, pv = attn._decode_w3(x)
+    full = x.float() @ w3.dequantize(qkvg).T  # [sets, rows, 2q + 2kv]
+    q, kv, r = attn.q_size, c.KV_SIZE, attn.r_size
+    side = project(attn.side, x[0]).float()
+    expect_q = torch.cat([full[0, :, :q], side[:, :r], full[0, :, q + 2 * kv:], side[:, r:]], -1)
+    expect_k, expect_v = full[sets // 2, :, q:q + kv], full[-1, :, q + kv:q + 2 * kv]
+    if attn.taps is not None:
+        expect_k = torch.cat([expect_k, project(attn.taps[0], x[sets // 2]).float()], -1)
+        expect_v = torch.cat([expect_v, project(attn.taps[1], x[-1]).float()], -1)
+    for got, expected in ((pq, expect_q), (pk, expect_k), (pv, expect_v)):
+        assert got.shape == expected.shape
+        assert cosine(got.float(), expected) > 0.999
+
+
 def test_decode_continues_what_prefill_computes():
     """On the pinned checkpoint: tokens decoded through the engine (chunked prefill, conv windows and K/V carried in
     the pools, decode graphs) against one stand-alone prefill of prompt plus output. The pool keeps BF16 K/V as the

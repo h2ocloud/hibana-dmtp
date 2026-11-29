@@ -78,7 +78,7 @@ class MessageGate:
 
 
 class Layer:
-    def __init__(self, w, index: int, device: torch.device, precision: str, experts3=None):
+    def __init__(self, w, index: int, device: torch.device, precision: str, experts3=None, attention3=None):
         p = f"{c.PREFIX}.layers.{index}"
         self.index = index
         self.local = index in c.LOCAL_LAYERS
@@ -87,7 +87,7 @@ class Layer:
         # a sliding layer normalizes one attention input; a full-attention layer its query, key and value inputs apart
         self.attn_norms = torch.stack([norm("attn_norm")] * 3 if self.local else [norm(f"{n}_input_norm") for n in "qkv"]).contiguous()
         self.mlp_norm = norm("mlp_norm").view(1, c.HIDDEN_SIZE).contiguous()
-        self.attn = Attention(w, f"{p}.attn", self.local, device, precision)
+        self.attn = Attention(w, f"{p}.attn", self.local, device, precision, attention3)
         self.moe = Moe(w, f"{p}.mlp", device, experts3)
         self.attn_taps = w.get(f"{p}.attn_sconv.weight").to(device).float().view(c.HIDDEN_SIZE, c.CONV_KERNEL).contiguous()
         self.mlp_taps = w.get(f"{p}.mlp_sconv.weight").to(device).float().view(c.HIDDEN_SIZE, c.CONV_KERNEL).contiguous()
@@ -235,9 +235,12 @@ class Inkling:
         self.target = target
         self.eos = int(target.load_model_config(snap)["eos_token_id"])
         self.w3_identity = None
-        self.precision = cfg.inkling_trunk  # bf16 | fp8: the attention projections and the head
+        # bf16 | fp8: the attention projections and the head; w3: fp8, decode calls on the 3-bit attention copies
+        self.precision = "fp8" if cfg.inkling_trunk == "w3" else cfg.inkling_trunk
         # HIBANA_W3_DECODE with HIBANA_W3_CHECKPOINT: the calibrated 3-bit routed experts serve every call (moe.py)
         calibrated = None
+        if cfg.inkling_trunk == "w3" and not cfg.w3_decode:
+            raise ValueError("HIBANA_INKLING_TRUNK=w3 serves the W3 checkpoint's attention copies: it needs HIBANA_W3_DECODE=1")
         if cfg.w3_decode:
             if not cfg.w3_checkpoint:
                 raise ValueError("Inkling's 3-bit experts are calibrated only: HIBANA_W3_DECODE=1 needs HIBANA_W3_CHECKPOINT")
@@ -255,7 +258,12 @@ class Inkling:
         for i in range(c.NUM_LAYERS):
             experts3 = (calibrated.load_experts(i, c.NUM_EXPERTS, c.MOE_INTERMEDIATE_SIZE, c.HIDDEN_SIZE, self.device)
                         if calibrated else None)
-            self.layers.append(Layer(w, i, self.device, self.precision, experts3))
+            attention3 = None
+            if cfg.inkling_trunk == "w3":
+                q, kv = c.NUM_ATTENTION_HEADS * c.HEAD_DIM, c.KV_SIZE
+                attention3 = (calibrated.matrix(f"layers.{i}.attn.qkvg", 2 * q + 2 * kv, c.HIDDEN_SIZE, self.device),
+                              calibrated.matrix(f"layers.{i}.attn.o", c.HIDDEN_SIZE, q, self.device))
+            self.layers.append(Layer(w, i, self.device, self.precision, experts3, attention3))
             if log and (i + 1) % 6 == 0:
                 log(f"  loaded {i + 1}/{c.NUM_LAYERS} layers ({time.perf_counter() - started:.0f}s, {torch.cuda.memory_allocated() / 2**30:.1f} GiB)")
         # each core layer's message queries, [layers, 4, H]: query, key, value, MLP
