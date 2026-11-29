@@ -72,7 +72,9 @@ class Moe:
         iff slots[q] != 0 (a graph's padding sits on the dummy slot 0). The FP32 logits of the BF16 operands: the
         decode route kernel's sums under `LOGIT_GEMM_ROWS` rows (2-4 us where the FP32 product took 7-14), a cuBLAS
         BF16 product with FP32 accumulation from there (4-5 us at 64-128 rows against 13-18), which sums in another
-        order than the plain routes."""
+        order than the plain routes. The 3-bit experts take unfilled slots as no expert (id NUM_EXPERTS, which
+        `w3_moe` skips) rather than the row's top expert at weight 0: repeated in a row, that expert would hold more
+        pairs than the call has rows, past what the kernel's small calls plan for."""
         from hibana.model.nemotron.moe import route_budget
         x = x.contiguous()
         if x.shape[0] < LOGIT_GEMM_ROWS:
@@ -80,8 +82,9 @@ class Moe:
         else:
             logits = torch.mm(x, self.router16.T, out_dtype=torch.float32)
         ids, weights, _ = route_budget(logits, self.bias, c.EXPERTS_PER_TOKEN, 0, self.keep,
-                                       self.budget, slots, steps, per_request=self.per_request, scale=c.ROUTE_SCALE,
-                                       id_dtype=torch.int64)
+                                       self.budget, slots, steps, per_request=self.per_request, repeat=self.w3 is None,
+                                       scale=c.ROUTE_SCALE,
+                                       id_dtype=torch.int64 if self.w3 is None else torch.int32)
         return ids, weights
 
     def __call__(self, x: torch.Tensor, slots: torch.Tensor | None = None, steps: int = 1) -> torch.Tensor:

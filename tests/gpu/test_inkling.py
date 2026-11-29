@@ -305,6 +305,33 @@ def test_shared_experts_agree_on_both_paths(fp4):
     assert torch.isfinite(packed).all() and cosine(packed, dense) > 0.9999
 
 
+def test_three_bit_experts_under_sharing():
+    """HIBANA_W3_DECODE's experts under expert sharing in a padded decode call: 2 requests x 8 rows, the second a
+    graph's padding (slot 0), and a budget under a row's 8 experts, so rows leave slots unfilled. Those must name no
+    expert: as the row's top expert at weight 0 (route_budget's `repeat`) one expert held more pairs than the call's
+    16 rows and the kernel's small-call path wrote past its tile (an illegal address in `fast`'s graph capture).
+    Against `w3_moe.reference` over the filled slots."""
+    from hibana.kernels import w3_moe
+    w = layer_weights(3)
+    p = f"{c.PREFIX}.layers.3.mlp.experts"
+    raw = {name: [w[f"{p}.{name}_weight{s}"].to(DEVICE) for s in ("", "_scale", "_amax", "_outer_scale_denominator")]
+           for name in ("w13", "w2")}
+    scale2 = {name: (amax / den).float() for name, (_, _, amax, den) in raw.items()}
+    three, _ = w3_moe.calibrate(raw["w13"][0], raw["w13"][1], scale2["w13"], raw["w2"][0], raw["w2"][1], scale2["w2"])
+    moe = Moe(w, f"{c.PREFIX}.layers.3.mlp", DEVICE, three)
+    moe.keep, moe.per_request, moe.budget = 2, 4, 6
+    gen = torch.Generator().manual_seed(9)
+    x = (torch.randn((1, H), generator=gen) + 0.3 * torch.randn((16, H), generator=gen)).to(torch.bfloat16).to(DEVICE)
+    slots = torch.tensor([1, 0], dtype=torch.int32, device=DEVICE)
+    ids, weights = moe.share(x, slots, 8)
+    filled = ids < c.NUM_EXPERTS
+    assert not filled[8:].any() and not filled[:8].all()
+    got = moe(x, slots, 8)
+    torch.cuda.synchronize()
+    expected = w3_moe.reference(three, x, torch.where(filled, ids, 0), weights * filled).float()
+    assert float((got.float() - expected).norm() / expected.norm()) < 4e-3
+
+
 def test_decode_continues_what_prefill_computes():
     """On the pinned checkpoint: tokens decoded through the engine (chunked prefill, conv windows and K/V carried in
     the pools, decode graphs) against one stand-alone prefill of prompt plus output. The pool keeps BF16 K/V as the
