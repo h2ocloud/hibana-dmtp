@@ -175,7 +175,8 @@ def w3_moe(experts: W3Experts, x: torch.Tensor, ids: torch.Tensor, weights: torc
     nothing (an unfilled slot, `flashnext_fused.route_budget` without `repeat`). With `pairs`, the FP32 output of each
     (row, k) pair [M * k, 2560], unsummed (`flashnext_fused.moe_combine_pairs` sums them; rows of skipped pairs are
     garbage). `pairs_bf16`: those pairs in BF16, rounded once from the FP32 the kernel accumulates (prefill calls: the
-    pairs are the call's widest tensor, written by fc2 and read back by the combine)."""
+    pairs are the call's widest tensor, written by fc2 and read back by the combine); without `pairs`, the sum of the
+    pairs so rounded (Inkling's prefill calls)."""
     ids = ids.to(torch.int32).contiguous()
     order = ids.new_empty(0)
     if ids.numel() > ORDER_IN_KERNEL:  # a stable sort keeps each expert's pairs in row order
@@ -186,7 +187,7 @@ def w3_moe(experts: W3Experts, x: torch.Tensor, ids: torch.Tensor, weights: torc
         order = torch.sort(key, stable=True).indices.to(torch.int32)
     return w3._module().w3_moe(x.contiguous(), ids, weights.float().contiguous(), order,
                                experts.planes13, experts.scales13, experts.row13, experts.planes2, experts.scales2, experts.row2,
-                               experts.lut, experts.fc2_lut, experts.base, WIDE_ROWS, 2 if pairs and pairs_bf16 else int(pairs))
+                               experts.lut, experts.fc2_lut, experts.base, WIDE_ROWS, (2 if pairs else 3) if pairs_bf16 else int(pairs))
 
 
 def quant_e4m3(t: torch.Tensor, stage: str) -> torch.Tensor:

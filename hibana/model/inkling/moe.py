@@ -100,8 +100,9 @@ class Moe:
         else:
             ids, weights = self.route(x)
         if self.w3 is not None:
-            from hibana.kernels.w3_moe import w3_moe
-            return w3_moe(self.w3, x, ids, weights)
+            from hibana.kernels.w3_moe import WIDE_ROWS, w3_moe
+            # prefill-sized calls sum the pairs from BF16, as Flash-Next's do: half the traffic of the FP32 pairs
+            return w3_moe(self.w3, x, ids, weights, pairs_bf16=rows >= WIDE_ROWS)
         nvfp4 = self.packed[0].dtype == torch.uint8
         if self.pair_calls and rows <= prefill.PAIR_ROWS:
             quantize = prefill.quantize_nvfp4 if nvfp4 else prefill.quantize_mxfp8

@@ -201,3 +201,25 @@ def test_bf16_pairs_are_the_fp32_pairs_rounded(experts, m, expert_parallel):
     expected = fk.moe_combine_pairs(fp32.to(torch.bfloat16).float(), ids, weights, shared, x, gate, ex.base, ex.experts)
     actual = fk.moe_combine_pairs(bf16, ids, weights, shared, x, gate, ex.base, ex.experts)
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("m", [5, 64, 1100])  # 1100: past WIDE_ROWS, the pass kernel
+def test_sum_of_bf16_pairs(m):
+    """Inkling's prefill calls sum the pairs rounded to BF16 (`pairs_bf16` without `pairs`): the kernel's own sum, in
+    selection order, of the very BF16 pairs `pairs_bf16=True, pairs=True` returns. A combine that read the FP32 pair
+    buffer it no longer writes, or the wrong pair's row, would land far from it."""
+    experts = random_experts(w3_moe.INKLING_HIDDEN, 1152, seed=7)
+    torch.manual_seed(900 + m)
+    x = 4 * torch.randn(m, w3_moe.INKLING_HIDDEN, device="cuda", dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(E, device="cuda")[:8] for _ in range(m)]).to(torch.int32)
+    ids[::7, 3] = E  # an empty slot: no expert
+    weights = 8 * torch.softmax(torch.randn(m, 8, device="cuda"), -1)
+    pairs = w3_moe.w3_moe(experts, x, ids, weights, pairs=True, pairs_bf16=True).float().view(m, 8, -1)
+    expected = torch.zeros(m, pairs.shape[2], device="cuda")
+    for k in range(8):
+        expected += torch.where(ids[:, k:k + 1] < E, weights[:, k:k + 1] * pairs[:, k], 0)
+    got = w3_moe.w3_moe(experts, x, ids, weights, pairs_bf16=True).float()
+    assert float((got - expected.bfloat16().float()).abs().max() / expected.abs().max()) < 1e-2
+    assert float((got - expected).norm() / expected.norm()) < 2e-3
+    fp32 = w3_moe.w3_moe(experts, x, ids, weights).float()
+    assert float((got - fp32).norm() / fp32.norm()) < 4e-3
