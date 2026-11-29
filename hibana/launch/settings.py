@@ -59,8 +59,10 @@ TARGET_SETTINGS = {
     # incoai's DFlash2 draft (a block of seven; HIBANA_PROPOSER=dspark drafts with the checkpoint's bundled DSpark),
     # text only. No layer is recurrent, so there is nothing to reconstruct: verification keeps each row's convolution
     # windows (snapshots)
+    # HIBANA_W3_DECODE=1 (no profile sets it) serves the published calibrated 3-bit experts; there are no nearest-rounded ones
     "inkling": {"HIBANA_SERVICE": "hibana-inkling", "HIBANA_PORT": "30007", "HIBANA_PROPOSER": "dflash2", "HIBANA_SPEC": "7",
-                "HIBANA_VERIFY_STATE": "snapshots"},
+                "HIBANA_VERIFY_STATE": "snapshots", "w3_calibrated_only": True, "w3_required": True,
+                "w3_fallback": "HIBANA_W3_DECODE=0 to serve the checkpoint's packed experts"},
 }
 # The recurrent-state formats each recurrence stores (HIBANA_SSM_STATE, cache/ssm_format.py): the per-window integer
 # formats on both, Mamba-2's FP16 with stochastic rounding.

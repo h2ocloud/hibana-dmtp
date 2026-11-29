@@ -264,10 +264,26 @@ acceptance and no sharing:
 | DFlash2, FP8 trunk | 69.2 | 126.7 | 191.8 | 303.4 |
 | DFlash2, `fast` | 93.0 | 164.7 | 241.4 | 369.4 |
 
+## 3-bit experts
+
+`HIBANA_W3_DECODE=1` (no profile sets it) serves calibrated 3-bit routed experts in place of the checkpoint's packed
+ones: [`yemara/Inkling-2-Mini-hibana-w3`](https://huggingface.co/yemara/Inkling-2-Mini-hibana-w3), pinned in
+`model/inkling/config.py` and fetched like the other targets' copies ([calibration](w3-calibration.md)). They are
+the W3 format of `kernels/w3_moe.py`, fitted by GPTQ with Hessians summed over the three passes of each core layer,
+then distilled against the checkpoint; the model card describes the fit and its measurements. Every call runs them,
+decode to prefill, on the W3 MoE kernel (its `InklingShape`: the softcapped activation in the fc1 epilogue), and the
+packed experts are never loaded. The repository also carries 3-bit attention copies, which are not read: the
+attention projections and the head stay as `HIBANA_INKLING_TRUNK` makes them. Expert sharing applies as it does to
+the packed experts. There are no nearest-rounded copies: without the checkpoint the setting refuses to start.
+
+The 3-bit experts hold 9.3 GiB against the packed ones' 12.4, and a decode token reads 1.25 GB of them over its 48
+visits. They are not yet judged by the lossy-change gate, so no profile serves them.
+
 ## Memory
 
 Loaded weights take 18 GiB: the packed experts (12.4 GiB), which every path reads as stored, the trunk, embeddings
-and head, the routers and gates, and the drafter (0.7 GiB). The pools are planned from what remains.
+and head, the routers and gates, and the drafter (0.7 GiB); with the 3-bit experts about 15 GiB. The pools are planned
+from what remains.
 
 ## Chat format
 

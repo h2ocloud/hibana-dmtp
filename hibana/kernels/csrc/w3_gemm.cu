@@ -12,8 +12,8 @@
 // in flight per warp, so the kernel is bound by the weight stream at 16
 // through 64 activation rows. Small N splits K across blocks; the last block
 // of a column reduces the FP32 partials. Namespace `moe` runs the same streaming loop over routed experts held in
-// this format (grouped by expert, rows gathered; hibana/kernels/w3_moe.py): Flash-Next's gated SiLU experts and
-// Nemotron's non-gated ReLU^2 latent experts, one template over the geometry.
+// this format (grouped by expert, rows gathered; hibana/kernels/w3_moe.py): Flash-Next's gated SiLU experts, Inkling's
+// softcapped ones and Nemotron's non-gated ReLU^2 latent experts, one template over the geometry.
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -652,11 +652,22 @@ constexpr int kE = 512, kPass = 64, kOrderInKernel = 640;
 struct FlashNextShape {
   static constexpr int H = 2560, I = 640, TOPK = 10;
   static constexpr bool GATED = true;  // fc1 rows: up and gate (2 I), h = silu(gate) * up
+  static constexpr bool SOFTCAP = false;
   static constexpr int N1 = 2 * I;      // fc1 rows per expert
+};
+// Inkling 2 Mini: gated, h = 4 tanh(g / 4) * sigmoid(g) * 25 tanh(u / 25) in FP32, then BF16 (model/inkling/moe.py);
+// 128 experts, top 8, the route scale in the router's weights.
+struct InklingShape {
+  static constexpr int H = 2304, I = 1152, TOPK = 8;
+  static constexpr bool GATED = true;
+  static constexpr bool SOFTCAP = true;
+  static constexpr float GATE_CAP = 4.f, UP_CAP = 25.f;
+  static constexpr int N1 = 2 * I;
 };
 struct NemotronShape {
   static constexpr int H = 1024, I = 2688, TOPK = 22;
   static constexpr bool GATED = false;  // fc1 rows: up alone (I), h = relu(up)^2
+  static constexpr bool SOFTCAP = false;
   static constexpr int N1 = I;
 };
 // Wide calls (`gemm_pass_kernel`) run passes of up to kWide pairs: one expansion of an expert's codes then feeds up to
@@ -1110,7 +1121,11 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
           for (int i = 0; i < 2; ++i) {
             const int j = nt * 8 + 2 * t + i;
             const float u = bf16r(acc[mt][nt][2 * half + i] * rs[j]), gv = bf16r(acc[mt][nt + 2][2 * half + i] * rs[16 + j]);
-            hsm[m][warp * 16 + j] = bf16r(gv / (1.f + __expf(-gv)) * u);
+            if constexpr (S::SOFTCAP) {
+              hsm[m][warp * 16 + j] = bf16r(S::GATE_CAP * tanhf(gv / S::GATE_CAP) / (1.f + expf(-gv)) * (S::UP_CAP * tanhf(u / S::UP_CAP)));
+            } else {
+              hsm[m][warp * 16 + j] = bf16r(gv / (1.f + __expf(-gv)) * u);
+            }
           }
       }
     }
@@ -1375,6 +1390,8 @@ torch::Tensor w3_moe(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, 
   const int64_t width = x.size(1), fc1 = row13.size(1);
   if (width == FlashNextShape::H && fc1 == FlashNextShape::N1)
     return run<FlashNextShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
+  if (width == InklingShape::H && fc1 == InklingShape::N1)
+    return run<InklingShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
   if (width == NemotronShape::H && fc1 == NemotronShape::N1)
     return run<NemotronShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
   TORCH_CHECK(false, "w3_moe: no expert geometry with x width ", width, " and ", fc1, " fc1 rows per expert");

@@ -7,7 +7,9 @@
 
 The experts run on the checkpoint's packed tensors (NVFP4 in layers 0-19, MXFP8 in 20-23), their inputs quantized as
 hf_quant_config.json requires. Prefill and wide decode or verification calls sort the (token, expert) pairs by
-expert; calls of up to `PAIR_ROWS` rows multiply each pair where it is (`kernels/inkling_prefill.py`).
+expert; calls of up to `PAIR_ROWS` rows multiply each pair where it is (`kernels/inkling_prefill.py`). With
+HIBANA_W3_DECODE the calibrated 3-bit experts (`kernels/w3_moe.py`) serve every call, decode to prefill, and the
+packed tensors are never loaded.
 HIBANA_MOE_KEEP / HIBANA_MOE_BUDGET (the fast and throughput profiles: keep 4, 12:48; off in exact) share experts
 across a decode or verification call through Nemotron's `route_budget`, which ranks the same way.
 """
@@ -31,13 +33,17 @@ def expert_names(prefix: str, name: str) -> list[str]:
 class Moe:
     pair_calls = True  # False: every call sorts its pairs by expert, as prefill's do
 
-    def __init__(self, w, prefix: str, device: torch.device):
+    def __init__(self, w, prefix: str, device: torch.device, w3=None):
+        """`w3`: this layer's calibrated 3-bit experts (kernels/w3_moe.W3Experts, from the W3 checkpoint) or None."""
         self.router16 = w.get(f"{prefix}.gate.weight").to(device).contiguous()  # [E, H] BF16, as the route kernels read it
         self.bias = w.get(f"{prefix}.gate.bias").to(device).float()
-        raw13, raw2 = self._read(w, expert_names(prefix, "w13"), device), self._read(w, expert_names(prefix, "w2"), device)
-        # the checkpoint's packed tensors, as every kernel reads them: weights, block scales (bytes), expert factors;
-        # w13's rows alternate gate, up
-        self.packed = (*self._pack(raw13), *self._pack(raw2))
+        self.w3 = w3
+        self.packed = ()
+        if w3 is None:
+            raw13, raw2 = self._read(w, expert_names(prefix, "w13"), device), self._read(w, expert_names(prefix, "w2"), device)
+            # the checkpoint's packed tensors, as every kernel reads them: weights, block scales (bytes), expert factors;
+            # w13's rows alternate gate, up
+            self.packed = (*self._pack(raw13), *self._pack(raw2))
         from hibana.engine.config import current
         cfg = current()
         self.keep = cfg.moe_keep if cfg.moe_keep < c.EXPERTS_PER_TOKEN else 0  # 0: every row's top 8
@@ -55,8 +61,8 @@ class Moe:
 
     @property
     def expert_bytes(self) -> int:
-        """Every packed expert's bytes; a decode token reads `EXPERTS_PER_TOKEN` of the `NUM_EXPERTS`."""
-        return sum(t.numel() * t.element_size() for t in self.packed)
+        """Every expert's bytes; a decode token reads `EXPERTS_PER_TOKEN` of the `NUM_EXPERTS`."""
+        return self.w3.bytes if self.w3 is not None else sum(t.numel() * t.element_size() for t in self.packed)
 
     def route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return prefill.route(x.contiguous(), self.router16, self.bias, c.EXPERTS_PER_TOKEN, c.ROUTE_SCALE)
@@ -81,7 +87,6 @@ class Moe:
     def __call__(self, x: torch.Tensor, slots: torch.Tensor | None = None, steps: int = 1) -> torch.Tensor:
         """x [M, H] BF16 -> the routed experts' weighted sum, BF16. `slots` and `steps` (decode and verification:
         the requests' state slots, rows a request) let HIBANA_MOE_KEEP share experts."""
-        nvfp4 = self.packed[0].dtype == torch.uint8
         x = x.contiguous()
         rows = x.shape[0]
         shared = bool(self.keep) and slots is not None
@@ -91,6 +96,10 @@ class Moe:
             ids, weights = kernels.route(x, self.router16, self.bias, c.EXPERTS_PER_TOKEN, c.ROUTE_SCALE)
         else:
             ids, weights = self.route(x)
+        if self.w3 is not None:
+            from hibana.kernels.w3_moe import w3_moe
+            return w3_moe(self.w3, x, ids, weights)
+        nvfp4 = self.packed[0].dtype == torch.uint8
         if self.pair_calls and rows <= prefill.PAIR_ROWS:
             quantize = prefill.quantize_nvfp4 if nvfp4 else prefill.quantize_mxfp8
             act = prefill.pair_mm(quantize(x), ids, c.EXPERTS_PER_TOKEN, *self.packed[:3], swiglu=(c.GATE_SOFTCAP, c.UP_SOFTCAP), repeats=shared)
