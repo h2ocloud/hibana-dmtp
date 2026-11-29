@@ -275,14 +275,32 @@ decode to prefill, on the W3 MoE kernel (its `InklingShape`: the softcapped acti
 packed experts are never loaded. The repository also carries 3-bit attention copies, which are not read: the
 attention projections and the head stay as `HIBANA_INKLING_TRUNK` makes them. Expert sharing applies as it does to
 the packed experts. There are no nearest-rounded copies: without the checkpoint the setting refuses to start.
+Under sharing a row's unfilled slots name no expert (`route_budget` without `repeat`), as on Flash-Next: the row's
+top expert repeated at weight 0 would hold more pairs than the call has rows. Prefill-sized calls (from `WIDE_ROWS`
+rows) sum the pairs from BF16, as Flash-Next's prefill does.
 
-The 3-bit experts hold 9.3 GiB against the packed ones' 12.4, and a decode token reads 1.25 GB of them over its 48
-visits. They are not yet judged by the lossy-change gate, so no profile serves them.
+The 3-bit experts hold 9.3 GiB against the packed ones' 12.4 (11.3 GiB allocated once the layers load, against 16.6),
+and a decode token reads 3.00 GB of weights instead of 3.59. One layer's routed experts, the same routing, after an
+L2 flush: at 1 to 256 rows 1.4-1.6x faster than the packed NVFP4 experts and 2.1-3.0x faster than the MXFP8 ones
+(layers 20-23), from about 180 GB/s at one row to 220 at 64; at 2,048 rows, a prefill chunk, 0.87x and 1.33x. A
+2,048-token real-text chunk with the FP8 trunk prefills in 472 ms against 463.
+
+Served on one GB10 over the 18 h2h prompts (as [DSpark](#dspark)'s table; one run each), the same build with and
+without them:
+
+| tokens/s | `fast`, 1 request, greedy | 1, T 0.7 | 4 streams, greedy | 4, T 0.7 | `throughput`, 8 greedy | 8, T 0.7 | 16 greedy | 16, T 0.7 |
+|---|---|---|---|---|---|---|---|---|
+| packed experts | 98.9 | 97.0 | 193.3 | 188.9 | 273.2 | 257.4 | 407.5 | 382.0 |
+| 3-bit experts | 121.6 | 109.2 | 253.6 | 243.6 | 377.8 | 345.0 | 531.0 | 488.7 |
+
+Cold prefill on `fast` (best of three) is unchanged: 4,087 / 3,996 / 3,939 tokens/s with the packed experts at
+2,000 / 9,000 / 17,000 tokens, 4,222 / 3,885 / 3,878 with the 3-bit ones. They are not yet judged by the lossy-change
+gate, so no profile serves them.
 
 ## Memory
 
 Loaded weights take 18 GiB: the packed experts (12.4 GiB), which every path reads as stored, the trunk, embeddings
-and head, the routers and gates, and the drafter (0.7 GiB); with the 3-bit experts about 15 GiB. The pools are planned
+and head, the routers and gates, and the drafter (0.7 GiB); the 3-bit experts take 5.3 GiB less. The pools are planned
 from what remains.
 
 ## Chat format
