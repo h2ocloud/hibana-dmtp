@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 
 MODEL_ID = "thinkingmachines/Inkling-2-Mini"
-MODEL_REVISION = "6e7c8248f75265bdd4fbab5273304243b5d8c2cb"
+MODEL_REVISION = "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
 MODEL_CACHE_KEY = "models--thinkingmachines--Inkling-2-Mini"
 MODEL_ARCHITECTURE = "Inkling2LoopForConditionalGeneration"
 PREFIX = "model.llm"
