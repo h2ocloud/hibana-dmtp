@@ -264,43 +264,57 @@ acceptance and no sharing:
 | DFlash2, FP8 trunk | 69.2 | 126.7 | 191.8 | 303.4 |
 | DFlash2, `fast` | 93.0 | 164.7 | 241.4 | 369.4 |
 
-## 3-bit experts
+## 3-bit checkpoint
 
-`HIBANA_W3_DECODE=1` (no profile sets it) serves calibrated 3-bit routed experts in place of the checkpoint's packed
-ones: [`yemara/Inkling-2-Mini-hibana-w3`](https://huggingface.co/yemara/Inkling-2-Mini-hibana-w3), pinned in
-`model/inkling/config.py` and fetched like the other targets' copies ([calibration](w3-calibration.md)). They are
-the W3 format of `kernels/w3_moe.py`, fitted by GPTQ with Hessians summed over the three passes of each core layer,
-then distilled against the checkpoint; the model card describes the fit and its measurements. Every call runs them,
-decode to prefill, on the W3 MoE kernel (its `InklingShape`: the softcapped activation in the fc1 epilogue), and the
-packed experts are never loaded. The repository also carries 3-bit attention copies, which are not read: the
-attention projections and the head stay as `HIBANA_INKLING_TRUNK` makes them. Expert sharing applies as it does to
-the packed experts. There are no nearest-rounded copies: without the checkpoint the setting refuses to start.
-Under sharing a row's unfilled slots name no expert (`route_budget` without `repeat`), as on Flash-Next: the row's
-top expert repeated at weight 0 would hold more pairs than the call has rows. Prefill-sized calls (from `WIDE_ROWS`
-rows) sum the pairs from BF16, as Flash-Next's prefill does.
+[`yemara/Inkling-2-Mini-hibana-w3`](https://huggingface.co/yemara/Inkling-2-Mini-hibana-w3), pinned in
+`model/inkling/config.py` and fetched like the other targets' copies ([calibration](w3-calibration.md)), carries
+calibrated 3-bit copies of the routed experts and of the attention projections (q|k|v|gate and o), in the W3 format
+of `kernels/w3.py`: fitted by GPTQ with Hessians summed over the three passes of each core layer, then distilled
+against the checkpoint (the model card describes the fit and its measurements). No profile serves them yet; there are
+no nearest-rounded copies, so without the checkpoint either setting refuses to start.
 
-The 3-bit experts hold 9.3 GiB against the packed ones' 12.4 (11.3 GiB allocated once the layers load, against 16.6),
-and a decode token reads 3.00 GB of weights instead of 3.59. One layer's routed experts, the same routing, after an
-L2 flush: at 1 to 256 rows 1.4-1.6x faster than the packed NVFP4 experts and 2.1-3.0x faster than the MXFP8 ones
-(layers 20-23), from about 180 GB/s at one row to 220 at 64; at 2,048 rows, a prefill chunk, 0.87x and 1.33x. A
-2,048-token real-text chunk with the FP8 trunk prefills in 472 ms against 463.
+- **Experts** (`HIBANA_W3_DECODE=1`): every call runs them, decode to prefill, on the W3 MoE kernel
+  (`kernels/w3_moe.py`, its `InklingShape`: the softcapped activation in the fc1 epilogue), and the packed experts are
+  never loaded. Expert sharing applies as it does to the packed experts; a row's unfilled slots name no expert
+  (`route_budget` without `repeat`), as on Flash-Next: the row's top expert repeated at weight 0 would hold more pairs
+  than the call has rows. Prefill-sized calls (from `WIDE_ROWS` rows) sum the pairs from BF16, as Flash-Next's
+  prefill does.
+- **Attention** (`HIBANA_INKLING_TRUNK=w3`, with `HIBANA_W3_DECODE=1`): decode and verification calls multiply the
+  3-bit q|gate and o on `w3_linear` up to 128 rows, and the 3-bit k and v up to 32 rows, past which the FP8 matrices
+  are faster (1024 x 2304 at 64 rows: 29 against 38 us); q|k|v|gate is one product when a visit's three inputs are
+  one. What the copies lack (the relative states and sinks, a full layer's convolution taps) stays in small FP8
+  matrices. Prefill and the vocabulary head stay FP8, as `HIBANA_INKLING_TRUNK=fp8` makes them.
 
-Served on one GB10 over the 18 h2h prompts (as [DSpark](#dspark)'s table; one run each), the same build with and
-without them:
+The 3-bit experts hold 9.3 GiB against the packed ones' 12.4. Loaded weights take 11.3 GiB with the 3-bit experts
+and 11.7 with the attention copies too, against 16.6, and a decode token reads 3.00 and 2.27 GB instead of 3.59. One
+layer's routed experts, the same routing, after an L2 flush: at 1 to 256 rows 1.4-1.6x faster than the packed NVFP4
+experts and 2.1-3.0x faster than the MXFP8 ones (layers 20-23), from about 180 GB/s at one row to 220 at 64; at
+2,048 rows, a prefill chunk, 0.87x and 1.33x. A 2,048-token real-text chunk with the FP8 trunk prefills in 472 ms
+against 463; cold prefill on `fast` (best of three) is 4,087 / 3,996 / 3,939 tokens/s with the packed experts at
+2,000 / 9,000 / 17,000 tokens and 4,222 / 3,885 / 3,878 with the 3-bit ones. Prefill's W3 expert products run at
+about 63 TFLOPS, a quarter of the GB10's `mma.sync` E4M3 rate (244): the wide pass holds 255 registers a thread
+and spills.
 
-| tokens/s | `fast`, 1 request, greedy | 1, T 0.7 | 4 streams, greedy | 4, T 0.7 | `throughput`, 8 greedy | 8, T 0.7 | 16 greedy | 16, T 0.7 |
+Served on one GB10 over the 18 h2h prompts (as [DSpark](#dspark)'s table; one run each), `fast` for 1 and 4
+requests and `throughput` for 8 and 16, one build:
+
+| tokens/s | 1, greedy | 1, T 0.7 | 4, greedy | 4, T 0.7 | 8, greedy | 8, T 0.7 | 16, greedy | 16, T 0.7 |
 |---|---|---|---|---|---|---|---|---|
-| packed experts | 98.9 | 97.0 | 193.3 | 188.9 | 273.2 | 257.4 | 407.5 | 382.0 |
-| 3-bit experts | 121.6 | 109.2 | 253.6 | 243.6 | 377.8 | 345.0 | 531.0 | 488.7 |
+| packed experts | 98.3 | 92.3 | 191.3 | 178.7 | 267.5 | 255.3 | 403.4 | 381.1 |
+| 3-bit experts | 122.3 | 103.1 | 253.1 | 241.6 | 378.2 | 347.6 | 533.8 | 504.4 |
+| 3-bit experts and attention | 137.2 | 121.4 | 269.0 | 249.8 | 369.6 | 355.7 | 535.2 | 502.4 |
 
-Cold prefill on `fast` (best of three) is unchanged: 4,087 / 3,996 / 3,939 tokens/s with the packed experts at
-2,000 / 9,000 / 17,000 tokens, 4,222 / 3,885 / 3,878 with the 3-bit ones. They are not yet judged by the lossy-change
-gate, so no profile serves them.
+Expert sharing still pays with the 3-bit experts: without it they decode 9-22% slower. The DFlash2 drafter in FP8
+(`HIBANA_DRAFT_PRECISION=fp8`, which with `HIBANA_W3_DECODE=1` packs its matrices to 3 bits) was within noise.
+
+Against `exact`, the lossy-change gate's first layer (decode step, one row a step) puts the 3-bit experts at KL 0.036
+and 92.6% argmax agreement, and the experts with the attention copies at 0.050 and 91.3%, against the floor's 0.016
+and 95.0%; both keep DFlash2's tokens a round (x1.035 and x1.019).
 
 ## Memory
 
 Loaded weights take 18 GiB: the packed experts (12.4 GiB), which every path reads as stored, the trunk, embeddings
-and head, the routers and gates, and the drafter (0.7 GiB); the 3-bit experts take 5.3 GiB less. The pools are planned
+and head, the routers and gates, and the drafter (0.7 GiB); the [3-bit checkpoint](#3-bit-checkpoint) about 5 GiB less. The pools are planned
 from what remains.
 
 ## Chat format
