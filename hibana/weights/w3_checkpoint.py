@@ -86,6 +86,10 @@ class CalibratedWeights:
             weight = interleave_rows(weight, linear.pairs)
         return weight
 
+    def matrix(self, name: str, out_features: int, in_features: int, device):
+        """One whole copy by its checkpoint name, without a linear to match (Inkling's attention copies)."""
+        return self._load(name, out_features, in_features, device)
+
     def load_many(self, items, window: int = 8):
         """`load` for each (name, linear, shard) in order, reading `window` files ahead."""
         items = list(items)

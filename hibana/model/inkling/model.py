@@ -42,9 +42,13 @@ def attn_res(blocks: list[torch.Tensor], partial: torch.Tensor, query: torch.Ten
     return torch.einsum("tnq,tnh->tqh", weights, stacked)
 
 
-# The sources whose arithmetic writes what the SSD tier stores (K/V, convolution windows, the drafter's context)
-KERNEL_SOURCES = tuple(Path(kernels.__file__).parent / name for name in
-                       ("csrc/inkling.cu", "inkling.py", "inkling_attention.py", "inkling_prefill.py", "inkling_dspark.py"))
+# The sources whose arithmetic writes what the SSD tier stores (K/V, convolution windows, the drafter's context): the
+# kernels, and the modules that dispatch them (call shapes, thresholds, the FP8 trunk's products)
+KERNEL_SOURCES = (tuple(Path(kernels.__file__).parent / name for name in
+                        ("csrc/inkling.cu", "inkling.py", "inkling_attention.py", "inkling_prefill.py", "inkling_dspark.py"))
+                  + tuple(Path(__file__).parent / name for name in ("model.py", "attention.py", "moe.py", "dspark.py"))
+                  + (Path(__file__).parents[1] / "flashnext" / "linear.py",))
+W3_SOURCES = tuple(Path(kernels.__file__).parent / name for name in ("csrc/w3_gemm.cu", "w3.py", "w3_moe.py"))
 
 
 def arithmetic_identity(cfg) -> dict:
@@ -53,6 +57,8 @@ def arithmetic_identity(cfg) -> dict:
     leaves, so a server never restores another's."""
     identity = {"trunk": cfg.inkling_trunk,
                 "kernels": hashlib.sha256(b"".join(p.read_bytes() for p in KERNEL_SOURCES)).hexdigest()[:16]}
+    if cfg.w3_decode:  # the 3-bit experts' kernel (the checkpoint itself is `w3_identity`)
+        identity["w3_kernels"] = hashlib.sha256(b"".join(p.read_bytes() for p in W3_SOURCES)).hexdigest()[:16]
     if 0 < cfg.moe_keep < c.EXPERTS_PER_TOKEN:  # Moe.keep: sharing on
         identity["moe_sharing"] = f"{cfg.moe_keep}:{cfg.moe_budget_per_request}:{cfg.moe_budget}"
     return identity
@@ -75,7 +81,7 @@ class MessageGate:
 
 
 class Layer:
-    def __init__(self, w, index: int, device: torch.device, precision: str):
+    def __init__(self, w, index: int, device: torch.device, precision: str, experts3=None, attention3=None):
         p = f"{c.PREFIX}.layers.{index}"
         self.index = index
         self.local = index in c.LOCAL_LAYERS
@@ -84,8 +90,8 @@ class Layer:
         # a sliding layer normalizes one attention input; a full-attention layer its query, key and value inputs apart
         self.attn_norms = torch.stack([norm("attn_norm")] * 3 if self.local else [norm(f"{n}_input_norm") for n in "qkv"]).contiguous()
         self.mlp_norm = norm("mlp_norm").view(1, c.HIDDEN_SIZE).contiguous()
-        self.attn = Attention(w, f"{p}.attn", self.local, device, precision)
-        self.moe = Moe(w, f"{p}.mlp", device)
+        self.attn = Attention(w, f"{p}.attn", self.local, device, precision, attention3)
+        self.moe = Moe(w, f"{p}.mlp", device, experts3)
         self.attn_taps = w.get(f"{p}.attn_sconv.weight").to(device).float().view(c.HIDDEN_SIZE, c.CONV_KERNEL).contiguous()
         self.mlp_taps = w.get(f"{p}.mlp_sconv.weight").to(device).float().view(c.HIDDEN_SIZE, c.CONV_KERNEL).contiguous()
         queries = f"{c.PREFIX}.attn_res"
@@ -232,7 +238,20 @@ class Inkling:
         self.target = target
         self.eos = int(target.load_model_config(snap)["eos_token_id"])
         self.w3_identity = None
-        self.precision = cfg.inkling_trunk  # bf16 | fp8: the attention projections and the head
+        # bf16 | fp8: the attention projections and the head; w3: fp8, decode calls on the 3-bit attention copies
+        self.precision = "fp8" if cfg.inkling_trunk == "w3" else cfg.inkling_trunk
+        # HIBANA_W3_DECODE with HIBANA_W3_CHECKPOINT: the calibrated 3-bit routed experts serve every call (moe.py)
+        calibrated = None
+        if cfg.inkling_trunk == "w3" and not cfg.w3_decode:
+            raise ValueError("HIBANA_INKLING_TRUNK=w3 serves the W3 checkpoint's attention copies: it needs HIBANA_W3_DECODE=1")
+        if cfg.w3_decode:
+            if not cfg.w3_checkpoint:
+                raise ValueError("Inkling's 3-bit experts are calibrated only: HIBANA_W3_DECODE=1 needs HIBANA_W3_CHECKPOINT")
+            from hibana.weights.w3_checkpoint import CalibratedWeights
+            calibrated = CalibratedWeights(cfg.w3_checkpoint, revision=target.model_revision)
+            if calibrated.expert_layers() != set(range(c.NUM_LAYERS)):
+                raise ValueError(f"the W3 checkpoint carries routed experts for {len(calibrated.expert_layers())} of {c.NUM_LAYERS} layers")
+            self.w3_identity = calibrated.identity
         started = time.perf_counter()
         w = SnapshotWeights(snap)
         get = lambda name: w.get(f"{c.PREFIX}.{name}").to(self.device)  # noqa: E731
@@ -240,7 +259,14 @@ class Inkling:
         self.embed_norm = get("embed_norm.weight").float()
         self.layers: list[Layer] = []
         for i in range(c.NUM_LAYERS):
-            self.layers.append(Layer(w, i, self.device, self.precision))
+            experts3 = (calibrated.load_experts(i, c.NUM_EXPERTS, c.MOE_INTERMEDIATE_SIZE, c.HIDDEN_SIZE, self.device)
+                        if calibrated else None)
+            attention3 = None
+            if cfg.inkling_trunk == "w3":
+                q, kv = c.NUM_ATTENTION_HEADS * c.HEAD_DIM, c.KV_SIZE
+                attention3 = (calibrated.matrix(f"layers.{i}.attn.qkvg", 2 * q + 2 * kv, c.HIDDEN_SIZE, self.device),
+                              calibrated.matrix(f"layers.{i}.attn.o", c.HIDDEN_SIZE, q, self.device))
+            self.layers.append(Layer(w, i, self.device, self.precision, experts3, attention3))
             if log and (i + 1) % 6 == 0:
                 log(f"  loaded {i + 1}/{c.NUM_LAYERS} layers ({time.perf_counter() - started:.0f}s, {torch.cuda.memory_allocated() / 2**30:.1f} GiB)")
         # each core layer's message queries, [layers, 4, H]: query, key, value, MLP

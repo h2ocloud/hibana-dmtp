@@ -22,6 +22,11 @@ PREFIX = "model.llm"
 # Block drafters trained on this checkpoint's features besides its bundled DSpark (`mtp.safetensors`)
 DRAFT_PINS = {"dflash2": ("incoai/Inkling-2-Mini-DFlash2", "4f9088ea66c21f2b99ed657d1941c306b03e84d2")}
 
+# Calibrated 3-bit routed experts for HIBANA_W3_DECODE=1 (model/inkling/moe.py): loop-aware GPTQ, then distilled
+# against this checkpoint. The repository's 3-bit attention copies are not read.
+W3_REPO = "yemara/Inkling-2-Mini-hibana-w3"
+W3_REVISION = "3060ccc5518f2fd3ebba7d5e8dca105368da01cd"
+
 STOP_TOKEN_IDS = (200006,)  # <|content_model_end_sampling|> (generation_config.json)
 
 HIDDEN_SIZE = 2304

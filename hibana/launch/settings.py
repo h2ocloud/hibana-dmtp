@@ -59,8 +59,10 @@ TARGET_SETTINGS = {
     # incoai's DFlash2 draft (a block of seven; HIBANA_PROPOSER=dspark drafts with the checkpoint's bundled DSpark),
     # text only. No layer is recurrent, so there is nothing to reconstruct: verification keeps each row's convolution
     # windows (snapshots)
+    # HIBANA_W3_DECODE=1 (no profile sets it) serves the published calibrated 3-bit experts; there are no nearest-rounded ones
     "inkling": {"HIBANA_SERVICE": "hibana-inkling", "HIBANA_PORT": "30007", "HIBANA_PROPOSER": "dflash2", "HIBANA_SPEC": "7",
-                "HIBANA_VERIFY_STATE": "snapshots"},
+                "HIBANA_VERIFY_STATE": "snapshots", "w3_calibrated_only": True, "w3_required": True,
+                "w3_fallback": "HIBANA_W3_DECODE=0 to serve the checkpoint's packed experts"},
 }
 # The recurrent-state formats each recurrence stores (HIBANA_SSM_STATE, cache/ssm_format.py): the per-window integer
 # formats on both, Mamba-2's FP16 with stochastic rounding.
@@ -579,7 +581,9 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
                "or HIBANA_SPEC=0")
         _check(values.get("HIBANA_VERIFY_STATE", "snapshots") == "snapshots", "Inkling verifies with HIBANA_VERIFY_STATE=snapshots (it has no recurrent state to reconstruct)")
         _check(kv_format in ("fp8", "sim-bf16"), "Inkling supports FP8 KV, or sim-bf16 for parity")
-        _check(values.get("HIBANA_INKLING_TRUNK", "bf16") in ("bf16", "fp8"), "HIBANA_INKLING_TRUNK must be bf16 or fp8")
+        _check(values.get("HIBANA_INKLING_TRUNK", "bf16") in ("bf16", "fp8", "w3"), "HIBANA_INKLING_TRUNK must be bf16, fp8 or w3")
+        _check(values.get("HIBANA_INKLING_TRUNK") != "w3" or values.get("HIBANA_W3_DECODE") == "1",
+               "HIBANA_INKLING_TRUNK=w3 reads the 3-bit checkpoint's attention copies: set HIBANA_W3_DECODE=1")
     _check(proposer in ("mtp", "dflash2", "dspark"), f"HIBANA_PROPOSER must be mtp, dflash2 or dspark (got {proposer!r})")
     _check(proposer != "dspark" or name == "inkling", "HIBANA_PROPOSER=dspark is Inkling's bundled drafter")
     _check(proposer != "mtp" or name != "inkling", "Inkling has no MTP head: HIBANA_PROPOSER=dspark or dflash2")

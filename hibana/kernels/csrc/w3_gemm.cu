@@ -12,8 +12,8 @@
 // in flight per warp, so the kernel is bound by the weight stream at 16
 // through 64 activation rows. Small N splits K across blocks; the last block
 // of a column reduces the FP32 partials. Namespace `moe` runs the same streaming loop over routed experts held in
-// this format (grouped by expert, rows gathered; hibana/kernels/w3_moe.py): Flash-Next's gated SiLU experts and
-// Nemotron's non-gated ReLU^2 latent experts, one template over the geometry.
+// this format (grouped by expert, rows gathered; hibana/kernels/w3_moe.py): Flash-Next's gated SiLU experts, Inkling's
+// softcapped ones and Nemotron's non-gated ReLU^2 latent experts, one template over the geometry.
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -652,11 +652,22 @@ constexpr int kE = 512, kPass = 64, kOrderInKernel = 640;
 struct FlashNextShape {
   static constexpr int H = 2560, I = 640, TOPK = 10;
   static constexpr bool GATED = true;  // fc1 rows: up and gate (2 I), h = silu(gate) * up
+  static constexpr bool SOFTCAP = false;
   static constexpr int N1 = 2 * I;      // fc1 rows per expert
+};
+// Inkling 2 Mini: gated, h = 4 tanh(g / 4) * sigmoid(g) * 25 tanh(u / 25) in FP32, then BF16 (model/inkling/moe.py);
+// 128 experts, top 8, the route scale in the router's weights.
+struct InklingShape {
+  static constexpr int H = 2304, I = 1152, TOPK = 8;
+  static constexpr bool GATED = true;
+  static constexpr bool SOFTCAP = true;
+  static constexpr float GATE_CAP = 4.f, UP_CAP = 25.f;
+  static constexpr int N1 = 2 * I;
 };
 struct NemotronShape {
   static constexpr int H = 1024, I = 2688, TOPK = 22;
   static constexpr bool GATED = false;  // fc1 rows: up alone (I), h = relu(up)^2
+  static constexpr bool SOFTCAP = false;
   static constexpr int N1 = I;
 };
 // Wide calls (`gemm_pass_kernel`) run passes of up to kWide pairs: one expansion of an expert's codes then feeds up to
@@ -1110,7 +1121,11 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
           for (int i = 0; i < 2; ++i) {
             const int j = nt * 8 + 2 * t + i;
             const float u = bf16r(acc[mt][nt][2 * half + i] * rs[j]), gv = bf16r(acc[mt][nt + 2][2 * half + i] * rs[16 + j]);
-            hsm[m][warp * 16 + j] = bf16r(gv / (1.f + __expf(-gv)) * u);
+            if constexpr (S::SOFTCAP) {
+              hsm[m][warp * 16 + j] = bf16r(S::GATE_CAP * tanhf(gv / S::GATE_CAP) / (1.f + expf(-gv)) * (S::UP_CAP * tanhf(u / S::UP_CAP)));
+            } else {
+              hsm[m][warp * 16 + j] = bf16r(gv / (1.f + __expf(-gv)) * u);
+            }
           }
       }
     }
@@ -1208,7 +1223,8 @@ __global__ void __launch_bounds__(256) combine_kernel(const Params p) {
 #pragma unroll
   for (int k = 0; k < kMaxTopk; ++k)
     if (e[k] >= 0)  // another rank's pairs (its partial sum has them) and empty slots add nothing
-      v += __ldg(p.weights + r * p.topk + k) * p.y[static_cast<size_t>(r * p.topk + k) * kH + col];
+      v += __ldg(p.weights + r * p.topk + k) * (p.yb ? __bfloat162float(p.yb[static_cast<size_t>(r * p.topk + k) * kH + col])
+                                                      : p.y[static_cast<size_t>(r * p.topk + k) * kH + col]);
   p.out[idx] = __float2bfloat16_rn(v);
 }
 
@@ -1242,15 +1258,16 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
   auto xs = torch::empty({M, kH / 32}, f32);
   auto hq = torch::empty({P, kI}, u8);
   auto hs = torch::empty({P, kI / 32}, f32);
-  auto y = torch::empty({pairs == 2 ? 0 : P, kH}, f32);
-  auto yb = pairs == 2 ? torch::empty({P, kH}, x.options()) : torch::Tensor();
+  const bool bf16_pairs = pairs >= 2;  // 2: returned in BF16; 3: summed here from BF16
+  auto y = torch::empty({bf16_pairs ? 0 : P, kH}, f32);
+  auto yb = bf16_pairs ? torch::empty({P, kH}, x.options()) : torch::Tensor();
   auto out = torch::empty({M, kH}, x.options());
   Params p{(const __nv_bfloat16*)x.data_ptr(), (const int*)ids.data_ptr(), (const float*)weights.data_ptr(),
            (const uint4*)planes13.data_ptr(), (const uint4*)scales13.data_ptr(), (const uint4*)planes2.data_ptr(), (const uint4*)scales2.data_ptr(),
            (const float*)row13.data_ptr(), (const float*)row2.data_ptr(), (int*)plan.data_ptr(),
            wide ? (int*)work.data_ptr() : nullptr, (int*)sorted.data_ptr(),
            (uint8_t*)xq.data_ptr(), (float*)xs.data_ptr(), (uint8_t*)hq.data_ptr(), (float*)hs.data_ptr(), (float*)y.data_ptr(),
-           pairs == 2 ? (__nv_bfloat16*)yb.data_ptr() : nullptr,
+           bf16_pairs ? (__nv_bfloat16*)yb.data_ptr() : nullptr,
            (__nv_bfloat16*)out.data_ptr(),
            static_cast<uint32_t>(lut & 0xFFFFFFFFu), static_cast<uint32_t>(static_cast<uint64_t>(lut) >> 32),
            static_cast<uint32_t>(lut2 & 0xFFFFFFFFu), static_cast<uint32_t>(static_cast<uint64_t>(lut2) >> 32), M, topk,
@@ -1282,7 +1299,7 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
     gemm_kernel<S, true, 4><<<dim3(kN1 / kBlockRows, slots), kWarps * 32, 0, stream>>>(p);
     gemm_kernel<S, false, 4><<<dim3(kH / kBlockRows, slots), kWarps * 32, 0, stream>>>(p);
   }
-  if (pairs) {  // the caller sums them (flashnext_fused.moe_combine_pairs: this combine's arithmetic, fused with the next step)
+  if (pairs == 1 || pairs == 2) {  // the caller sums them (flashnext_fused.moe_combine_pairs: this combine's arithmetic, fused with the next step)
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return pairs == 2 ? yb : y;
   }
@@ -1354,27 +1371,30 @@ std::vector<torch::Tensor> quant_groups(torch::Tensor x) {
 
 
 // Routed experts in the three-bit format for x [M, H] bf16, ids [M, k] int32, weights [M, k] fp32 -> bf16 [M, H] (the
-// routed sum; no shared expert). Two geometries, told apart by x's width and fc1's rows per expert: Flash-Next's gated
-// experts (H 2560, fc1 [up; gate] 1280 rows, k <= 10) and Nemotron's ReLU^2 latent experts (H 1024, fc1 up 2688 rows,
-// k <= 22). `lut` is fc1's codebook, `lut2` fc2's (Flash-Next: the same). The weights hold experts e_lo .. e_lo + E - 1 (all 512, or one
+// routed sum; no shared expert). Three geometries, told apart by x's width and fc1's rows per expert: Flash-Next's gated
+// experts (H 2560, fc1 [up; gate] 1280 rows, k <= 10), Inkling's softcapped ones (H 2304, fc1 2304 rows, k <= 8) and
+// Nemotron's ReLU^2 latent experts (H 1024, fc1 up 2688 rows, k <= 22). `lut` is fc1's codebook, `lut2` fc2's (Flash-Next: the same). The weights hold experts e_lo .. e_lo + E - 1 (all 512, or one
 // rank's range under expert parallelism): pairs routed elsewhere are skipped, and the result is this rank's partial
 // sum. With `pairs` 1, the FP32 output of every (row, k) pair [M * k, H] instead, unsummed (rows of pairs routed
-// elsewhere are not written); with `pairs` 2 the same in BF16. `wide_rows`: from this many rows each pass of up to kWide pairs gets its own block (`gemm_pass_kernel`; the same bits).
+// elsewhere are not written); with `pairs` 2 the same in BF16; with `pairs` 3 the sum, of the pairs rounded to BF16 (half the
+// traffic of FP32 pairs in prefill-sized calls). `wide_rows`: from this many rows each pass of up to kWide pairs gets its own block (`gemm_pass_kernel`; the same bits).
 // `order`: when there are more than 640 pairs, this rank's pairs stably sorted by expert first (int32 [M * k],
 // the others after them), else empty (the prep kernel sorts them). An id outside e_lo .. e_lo + E - 1 (another rank's
-// expert, or 512 and above: none) adds no pair, whatever its weight.
+// expert, or e_lo + E and above: none) adds no pair, whatever its weight.
 torch::Tensor w3_moe(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, torch::Tensor order,
                      torch::Tensor planes13, torch::Tensor scales13, torch::Tensor row13,
                      torch::Tensor planes2, torch::Tensor scales2, torch::Tensor row2, int64_t lut, int64_t lut2, int64_t e_lo,
                      int64_t wide_rows, int64_t pairs) {
   using namespace moe;
   TORCH_CHECK(x.dim() == 2 && x.size(0) >= 1, "w3_moe: x must be [M, H] with M >= 1");
-  TORCH_CHECK(pairs >= 0 && pairs <= 2, "pairs: 0 (the sum), 1 (FP32 pairs) or 2 (BF16 pairs)");
+  TORCH_CHECK(pairs >= 0 && pairs <= 3, "pairs: 0 (the sum), 1 (FP32 pairs), 2 (BF16 pairs) or 3 (the sum of BF16 pairs)");
   TORCH_CHECK(x.is_cuda() && x.dtype() == at::kBFloat16 && x.is_contiguous(), "x must be contiguous bf16");
   TORCH_CHECK(planes13.dim() >= 2 && row13.dim() == 2, "experts: planes [E, N/32, ...], row scales [E, N]");
   const int64_t width = x.size(1), fc1 = row13.size(1);
   if (width == FlashNextShape::H && fc1 == FlashNextShape::N1)
     return run<FlashNextShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
+  if (width == InklingShape::H && fc1 == InklingShape::N1)
+    return run<InklingShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
   if (width == NemotronShape::H && fc1 == NemotronShape::N1)
     return run<NemotronShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
   TORCH_CHECK(false, "w3_moe: no expert geometry with x width ", width, " and ", fc1, " fc1 rows per expert");

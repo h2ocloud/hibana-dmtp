@@ -9,21 +9,25 @@ from hibana.kernels import w3_moe
 E = 16  # the kernel reads only the experts the ids name
 
 
-@pytest.fixture(scope="module")
-def experts():
-    g = torch.Generator(device="cuda").manual_seed(5)
+def random_experts(hidden, inter, seed=5):
+    g = torch.Generator(device="cuda").manual_seed(seed)
 
     def nvfp4(rows, k):
         packed = torch.randint(0, 256, (E, rows, k // 2), generator=g, device="cuda", dtype=torch.uint8)
         scales = (torch.rand(E, rows, k // 16, generator=g, device="cuda") * 0.02 + 0.001).to(torch.float8_e4m3fn)
         return packed, scales
 
-    w13, s13 = nvfp4(2 * w3_moe.INTER, w3_moe.HIDDEN)
-    w2, s2 = nvfp4(w3_moe.HIDDEN, w3_moe.INTER)
+    w13, s13 = nvfp4(2 * inter, hidden)
+    w2, s2 = nvfp4(hidden, inter)
     scale2 = torch.rand(E, generator=g, device="cuda") * 0.5 + 0.25
     ex, report = w3_moe.calibrate(w13, s13, scale2, w2, s2, scale2.flip(0))
     assert 0.05 < report["w13"] < 0.3 and 0.05 < report["w2"] < 0.3
     return ex
+
+
+@pytest.fixture(scope="module")
+def experts():
+    return random_experts(w3_moe.HIDDEN, w3_moe.INTER)
 
 
 def matches_reference(experts, x, ids, weights):
@@ -46,6 +50,19 @@ def test_kernel_matches_reference(experts, m):
     x[:, ::97] *= 30  # outliers exercise the activation group scales
     ids = torch.stack([torch.randperm(E, device="cuda")[:w3_moe.TOPK] for _ in range(m)]).to(torch.int32)
     weights = torch.softmax(torch.randn(m, w3_moe.TOPK, device="cuda"), -1)
+    matches_reference(experts, x, ids, weights)
+
+
+@pytest.mark.parametrize("m", [1, 5, 16, 64, 200])
+def test_inkling_softcapped_experts(m):
+    """Inkling's geometry (2304 wide, 1152 inner, top 8) and softcapped activation, at sizes where both caps bend the
+    result away from a plain SiLU product."""
+    experts = random_experts(w3_moe.INKLING_HIDDEN, 1152, seed=7)
+    assert w3_moe.softcapped(experts)
+    torch.manual_seed(500 + m)
+    x = 4 * torch.randn(m, w3_moe.INKLING_HIDDEN, device="cuda", dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(E, device="cuda")[:8] for _ in range(m)]).to(torch.int32)
+    weights = 8 * torch.softmax(torch.randn(m, 8, device="cuda"), -1)
     matches_reference(experts, x, ids, weights)
 
 
@@ -184,3 +201,25 @@ def test_bf16_pairs_are_the_fp32_pairs_rounded(experts, m, expert_parallel):
     expected = fk.moe_combine_pairs(fp32.to(torch.bfloat16).float(), ids, weights, shared, x, gate, ex.base, ex.experts)
     actual = fk.moe_combine_pairs(bf16, ids, weights, shared, x, gate, ex.base, ex.experts)
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("m", [5, 64, 1100])  # 1100: past WIDE_ROWS, the pass kernel
+def test_sum_of_bf16_pairs(m):
+    """Inkling's prefill calls sum the pairs rounded to BF16 (`pairs_bf16` without `pairs`): the kernel's own sum, in
+    selection order, of the very BF16 pairs `pairs_bf16=True, pairs=True` returns. A combine that read the FP32 pair
+    buffer it no longer writes, or the wrong pair's row, would land far from it."""
+    experts = random_experts(w3_moe.INKLING_HIDDEN, 1152, seed=7)
+    torch.manual_seed(900 + m)
+    x = 4 * torch.randn(m, w3_moe.INKLING_HIDDEN, device="cuda", dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(E, device="cuda")[:8] for _ in range(m)]).to(torch.int32)
+    ids[::7, 3] = E  # an empty slot: no expert
+    weights = 8 * torch.softmax(torch.randn(m, 8, device="cuda"), -1)
+    pairs = w3_moe.w3_moe(experts, x, ids, weights, pairs=True, pairs_bf16=True).float().view(m, 8, -1)
+    expected = torch.zeros(m, pairs.shape[2], device="cuda")
+    for k in range(8):
+        expected += torch.where(ids[:, k:k + 1] < E, weights[:, k:k + 1] * pairs[:, k], 0)
+    got = w3_moe.w3_moe(experts, x, ids, weights, pairs_bf16=True).float()
+    assert float((got - expected.bfloat16().float()).abs().max() / expected.abs().max()) < 1e-2
+    assert float((got - expected).norm() / expected.norm()) < 2e-3
+    fp32 = w3_moe.w3_moe(experts, x, ids, weights).float()
+    assert float((got - fp32).norm() / fp32.norm()) < 4e-3
