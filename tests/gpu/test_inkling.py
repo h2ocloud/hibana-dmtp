@@ -332,6 +332,38 @@ def test_three_bit_experts_under_sharing():
     assert float((got.float() - expected).norm() / expected.norm()) < 4e-3
 
 
+@pytest.mark.parametrize("index, sets", [(7, 3), (7, 1), (11, 3), (11, 1)])
+def test_nf12_projections_are_the_bf16_ones(index, sets):
+    """HIBANA_INKLING_TRUNK=nf12: decode calls read the projections' lossless 12-bit copies (`kernels/nf12.py`) and
+    give the BF16 matrices' outputs bit for bit, at every row count `gemv` takes: a visit's query, key and value in
+    one launch (three inputs or one) and the output projection; the vocabulary head with a row of outliers, whose
+    groups come from the side buffer. Wider calls keep the BF16 matrices."""
+    from hibana.kernels import nf12
+    from hibana.model.inkling.attention import Attention, project
+    w = layer_weights(index)
+    p = f"{c.PREFIX}.layers.{index}.attn"
+    local = index in c.LOCAL_LAYERS
+    plain, packed = Attention(w, p, local, DEVICE, "bf16"), Attention(w, p, local, DEVICE, "nf12")
+    assert packed.qkv12.parts == tuple(lin.out_features for lin in (plain.query, plain.wk, plain.wv))
+    assert packed.bytes < 0.76 * plain.bytes
+    nq, nk = plain.query.out_features, plain.wk.out_features
+    gen = torch.Generator().manual_seed(index + sets)
+    head = (torch.randn((4096, H), generator=gen) * 0.02).to(torch.bfloat16)
+    head[5] *= 2.0 ** 11  # outside the window: escaped groups
+    head[-16:] = 0  # padding rows
+    head = head.to(DEVICE)
+    head12 = nf12.checked(head)
+    for rows in range(1, kernels.GEMV_ROWS + 1):
+        x = torch.randn((sets, rows, H), generator=gen).to(torch.bfloat16).to(DEVICE)
+        one = x if sets == 3 else x[0]
+        assert torch.equal(kernels.gemv(one, packed.qkv12).view(torch.int16), kernels.gemv(one, plain.qkv, nq, nq + nk).view(torch.int16))
+        a = torch.randn((rows, plain.q_size), generator=gen).to(torch.bfloat16).to(DEVICE)
+        assert torch.equal(project(packed.wo, a, packed.wo12).view(torch.int16), project(plain.wo, a).view(torch.int16))
+        assert torch.equal(kernels.gemv(x[0], head12).view(torch.int16), kernels.gemv(x[0], head).view(torch.int16))
+    wide = torch.randn((kernels.GEMV_ROWS + 1, plain.q_size), generator=gen).to(torch.bfloat16).to(DEVICE)
+    assert torch.equal(project(packed.wo, wide, packed.wo12).view(torch.int16), project(plain.wo, wide).view(torch.int16))
+
+
 @pytest.mark.parametrize("index, sets, rows", [(7, 3, 8), (11, 3, 4), (11, 1, 2), (7, 1, 40), (11, 3, 96)])  # 40, 96: FP8 k and v
 def test_three_bit_attention_projections(index, sets, rows):
     """HIBANA_INKLING_TRUNK=w3's decode projections: the 3-bit q|k|v|gate copy split at its tiles, the FP8 side

@@ -585,7 +585,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
                "or HIBANA_SPEC=0")
         _check(values.get("HIBANA_VERIFY_STATE", "snapshots") == "snapshots", "Inkling verifies with HIBANA_VERIFY_STATE=snapshots (it has no recurrent state to reconstruct)")
         _check(kv_format in ("fp8", "sim-bf16"), "Inkling supports FP8 KV, or sim-bf16 for parity")
-        _check(values.get("HIBANA_INKLING_TRUNK", "bf16") in ("bf16", "fp8", "w3"), "HIBANA_INKLING_TRUNK must be bf16, fp8 or w3")
+        _check(values.get("HIBANA_INKLING_TRUNK", "bf16") in ("bf16", "nf12", "fp8", "w3"), "HIBANA_INKLING_TRUNK must be bf16, nf12, fp8 or w3")
         _check(values.get("HIBANA_INKLING_TRUNK") != "w3" or values.get("HIBANA_W3_DECODE") == "1",
                "HIBANA_INKLING_TRUNK=w3 reads the 3-bit checkpoint's attention copies: set HIBANA_W3_DECODE=1")
     _check(proposer in ("mtp", "dflash2", "dspark"), f"HIBANA_PROPOSER must be mtp, dflash2 or dspark (got {proposer!r})")

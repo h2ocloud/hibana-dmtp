@@ -20,6 +20,7 @@ import torch
 
 from hibana.kernels import inkling as kernels
 from hibana.kernels import inkling_prefill as prefill
+from hibana.kernels import nf12
 from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.inkling import config as c
 
@@ -57,11 +58,14 @@ def padded_linear(weight: torch.Tensor, precision: str) -> TrunkLinear:
     return TrunkLinear.from_bf16(padded(weight), precision)
 
 
-def project(linear: TrunkLinear, x: torch.Tensor) -> torch.Tensor:
+def project(linear: TrunkLinear, x: torch.Tensor, packed: nf12.Nf12 | None = None) -> torch.Tensor:
     """`linear(x)` for decode-sized calls: a BF16 or FP8 matrix times up to `kernels.GEMV_ROWS` rows runs
     `kernels.gemv` (BF16 at one row: 232-245 GB/s against 160 through cuBLAS's GEMV; FP8 keeps the activations in
-    BF16, where `TrunkLinear`'s GEMV quantizes them to E4M3)."""
+    BF16, where `TrunkLinear`'s GEMV quantizes them to E4M3). `packed`: the BF16 matrix's 12-bit copy, which those
+    calls read instead (the same bits out); wider calls keep the BF16 matrix."""
     if linear.w3 is None and x.dim() == 2 and x.shape[0] <= kernels.GEMV_ROWS:
+        if packed is not None:
+            return kernels.gemv(x.contiguous(), packed)
         return kernels.gemv(x.contiguous(), linear.weight, scales=None if linear.scale is None else linear.scale.reshape(1))
     if linear.w3 is None and linear.scale is None and x.dim() == 2 and x.shape[0] <= kernels.QKV_ROWS and linear.in_features % 256 == 0:
         return kernels.qkv(x.contiguous(), linear.weight)  # a BF16 matrix past `gemv`'s rows: still at the read's cost
@@ -200,8 +204,10 @@ def relative_attention(q: torch.Tensor, rel: torch.Tensor, sink: torch.Tensor, k
 
 class Attention:
     def __init__(self, w, prefix: str, local: bool, device: torch.device, precision: str, w3=None):
-        """`precision`: bf16 keeps the checkpoint's projections, fp8 quantizes them at load (`TrunkLinear`). `w3`: the
-        calibrated 3-bit copies (q|k|v|gate, o) that decode calls multiply instead (HIBANA_INKLING_TRUNK=w3)."""
+        """`precision`: bf16 keeps the checkpoint's projections, nf12 also their lossless 12-bit copies, which decode
+        calls read (`kernels/nf12.py`), fp8 quantizes them at load (`TrunkLinear`). `w3`: the calibrated 3-bit copies
+        (q|k|v|gate, o) that decode calls multiply instead (HIBANA_INKLING_TRUNK=w3)."""
+        packed, precision = precision == "nf12", "bf16" if precision == "nf12" else precision
         self.local = local
         get = lambda name: w.get(f"{prefix}.{name}").to(device)  # noqa: E731
         stacked = lambda *names: padded(torch.cat([get(name) for name in names]))  # noqa: E731
@@ -224,6 +230,9 @@ class Attention:
             for lin, view in zip(linears, self.qkv.split([lin.weight.shape[0] for lin in linears])):
                 lin.weight = view
         self.wo = padded_linear(get("wo_ud.weight"), precision)
+        # the 12-bit copies: q | k | v as the one launch's three segments, each with its own scale
+        self.qkv12 = nf12.checked(self.qkv, tuple(lin.out_features for lin in (self.query, self.wk, self.wv))) if packed else None
+        self.wo12 = nf12.checked(self.wo.weight) if packed else None
         self.w3 = None
         if w3 is not None:
             self._attach_w3(*w3, get, precision)
@@ -284,6 +293,8 @@ class Attention:
         if self.w3 is not None:
             side = (self.side, *(self.taps or ()))
             return sum(self.w3[k].bytes for k in ("qkvg", "o")) + sum(lin.bytes for lin in side) + self.rel_proj.numel() * 2
+        if self.qkv12 is not None:
+            return self.qkv12.bytes + self.wo12.bytes + self.rel_proj.numel() * 2
         return sum(lin.bytes for lin in (self.query, self.wk, self.wv, self.wo)) + self.rel_proj.numel() * 2
 
     def decode(self, x: torch.Tensor, positions: torch.Tensor, layout: Layout, visit: int, kv_pool) -> torch.Tensor:
@@ -296,7 +307,8 @@ class Attention:
         if w3:
             pq, pk, pv = self._decode_w3(x)
         elif t <= kernels.GEMV_ROWS:
-            p = kernels.gemv(x if sets == 3 else x[0], self.qkv, nq, nq + nk, self.qkv_scales)
+            p = (kernels.gemv(x if sets == 3 else x[0], self.qkv12) if self.qkv12 is not None
+                 else kernels.gemv(x if sets == 3 else x[0], self.qkv, nq, nq + nk, self.qkv_scales))
             pq, pk, pv = p[:, :nq], p[:, nq:nq + nk], p[:, nq + nk:]
         elif t <= kernels.QKV_ROWS:  # one launch on the tensor cores, the stacked BF16 or E4M3 matrix
             p = kernels.qkv(x if sets == 3 else x[0], self.qkv, nq, nq + nk, self.qkv_scales)
@@ -313,7 +325,7 @@ class Attention:
         if w3:
             from hibana.kernels.w3 import w3_linear
             return w3_linear(attn.view(t, self.q_size), self.w3["o"])
-        return project(self.wo, attn.view(t, self.q_size))
+        return project(self.wo, attn.view(t, self.q_size), self.wo12)
 
     def forward(self, xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor, positions: torch.Tensor, layout: Layout,
                 visit: int, kv_pool) -> torch.Tensor:
