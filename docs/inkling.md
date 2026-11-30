@@ -107,14 +107,19 @@ kernel that reads more than a few tens of KB spreads over many blocks; a plain s
 not the 258 of the specification. The experts multiply whole packed rows a step (one row's eight NVFP4 up projections:
 104 us, a pure read of their bytes 102-104). The projections of up to four rows run `gemv`, each row split over warps that load
 1,536 contiguous bytes of it before multiplying (BF16 at one row: 232-245 GB/s, about a plain streaming read's rate,
-against 160 through cuBLAS's GEMV). A call's rows that route to one expert each multiply it, the later ones from
+against 160 through cuBLAS's GEMV). Wider calls up to `QKV_ROWS` run `qkv` on the tensor cores: a block stages a tile
+of the matrix's rows in shared memory a column step at a time and multiplies them with the rows' BF16 inputs (m16n8k16,
+FP32 sums), so the call still costs about one read of the matrix, less than three cuBLAS products on the BF16 trunk or
+three activation quantizations and FP8 GEMMs on the E4M3 one. Its sums are ordered differently from `gemv`'s and
+cuBLAS's. A call's rows that route to one expert each multiply it, the later ones from
 cache: with real verification routing (four rows of a request read about 19 distinct experts a visit) a call costs
 about its distinct experts' bytes, and grouping the rows by expert pays only from about 28 rows.
 
 The attention projections and the vocabulary head are the checkpoint's BF16 in `exact`. `HIBANA_INKLING_TRUNK=fp8`
 (and `w3`, which `fast` and `throughput` set, for prefill and the head) quantizes them at load (`TrunkLinear`, one scale a matrix): a decode token then
 streams 3.6 GB of weights instead of 5.4. Calls of up to four rows multiply the E4M3 matrices with the BF16
-activations in `gemv` (a visit's query, key and value in one launch); wider calls quantize the activations per call.
+activations in `gemv` (a visit's query, key and value in one launch), and so does `qkv` for the stacked query, key and
+value of calls up to `QKV_ROWS`; the other wider calls quantize the activations per call.
 On GSM8K (200 items, four at a time) `fast` scores 95.5% and `exact` 96.0%; quantizing the activations of every call
 instead scored 94.0% (paired against BF16 activations: 3 items better, 6 worse, not significant). The lossy-change
 gate judges it (`tools/lossy_gate.py --target inkling`, its first layer scored on the decode step, where the FP8 trunk

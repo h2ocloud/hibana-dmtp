@@ -701,6 +701,8 @@ __global__ void __launch_bounds__(kGemvMaxSplit * kGemvPerBlock * 32) gemv_kerne
 // Found by the kernel design agent. A call costs about one read of the matrix, less than three activation quantizations
 // and FP8 GEMMs, and the activations stay BF16. The sum order differs from `gemv_kernel`'s, so a row's result depends
 // on whether it runs here or there.
+// A BF16 matrix's rows (RAW) are staged the same way, eight threads a row, each reading four 16-byte runs that are
+// contiguous along the row; the products are the same. One to three segments.
 constexpr int kQkvTile = 32;   // output rows a block
 constexpr int kQkvK = 256;     // columns a step
 constexpr int kQkvSplit = 4;   // warp groups splitting a step's columns
@@ -712,7 +714,7 @@ __device__ __forceinline__ void mma_bf16(float* c, unsigned a0, unsigned a1, uns
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-template <int NT>  // 8-row groups of inputs: rows <= 8 NT
+template <int NT, bool RAW>  // 8-row groups of inputs: rows <= 8 NT; RAW: a BF16 matrix, not E4M3
 __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ w,
                                                           const float* __restrict__ scales, uint16_t* __restrict__ y, int rows, int k,
                                                           int n, int first, int second, int64_t set_stride) {
@@ -730,19 +732,21 @@ __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __rest
   __shared__ uint16_t sw[kQkvTile][kQkvK + 8];
   __shared__ uint16_t sx[NT * 8][kQkvK + 8];
   float c[NT][4] = {};
-  constexpr int WP = kQkvK / (32 * kQkvSplit);                          // 16-byte weight loads a thread a step
+  constexpr int WP = RAW ? 4 : kQkvK / (32 * kQkvSplit);                // 16-byte weight loads a thread a step
   constexpr int XP = (NT * 8 * kQkvK + kQkvThreads * 8 - 1) / (kQkvThreads * 8);  // and input loads
   uint4 wr[WP], xr[XP];
+  const int own = tid / (kQkvThreads / kQkvTile), j8 = tid % (kQkvThreads / kQkvTile);  // BF16: the thread's row, its place in it
   const int steps = k / kQkvK;
   for (int step = -1; step < steps; ++step) {
     const int kb = (step + 1) * kQkvK;
     if (kb < k) {  // the next step's bytes into registers
 #pragma unroll
       for (int j = 0; j < WP; ++j) {
-        const int i = tid * 16 + j * kQkvThreads * 16, rr = i / kQkvK, kk = i % kQkvK;
+        const int i = tid * 16 + j * kQkvThreads * 16, rr = RAW ? own : i / kQkvK, kk = i % kQkvK;
         uint4 v = make_uint4(0, 0, 0, 0);
         if (base + rr < end) {
-          const uint8_t* p = w + static_cast<int64_t>(base + rr) * k + kb + kk;
+          const uint8_t* p = RAW ? w + (static_cast<int64_t>(base + rr) * k + kb) * 2 + 128 * j + 16 * j8
+                                 : w + static_cast<int64_t>(base + rr) * k + kb + kk;
           asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
         }
         wr[j] = v;
@@ -773,12 +777,16 @@ __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __rest
     if (kb < k) {  // the next step into shared memory, the weights as BF16 (exact from E4M3)
 #pragma unroll
       for (int j = 0; j < WP; ++j) {
-        const int i = tid * 16 + j * kQkvThreads * 16, rr = i / kQkvK, kk = i % kQkvK;
-        const uint16_t* vp = reinterpret_cast<const uint16_t*>(&wr[j]);
+        if constexpr (RAW) {
+          *reinterpret_cast<uint4*>(&sw[own][64 * j + 8 * j8]) = wr[j];
+        } else {
+          const int i = tid * 16 + j * kQkvThreads * 16, rr = i / kQkvK, kk = i % kQkvK;
+          const uint16_t* vp = reinterpret_cast<const uint16_t*>(&wr[j]);
 #pragma unroll
-        for (int p = 0; p < 8; ++p) {
-          const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(vp[p], __NV_E4M3)));
-          *reinterpret_cast<__nv_bfloat162*>(&sw[rr][kk + 2 * p]) = __floats2bfloat162_rn(f.x, f.y);
+          for (int p = 0; p < 8; ++p) {
+            const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(vp[p], __NV_E4M3)));
+            *reinterpret_cast<__nv_bfloat162*>(&sw[rr][kk + 2 * p]) = __floats2bfloat162_rn(f.x, f.y);
+          }
         }
       }
 #pragma unroll
@@ -798,7 +806,7 @@ __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __rest
   }
   __syncthreads();
   if (part != 0) return;
-  const float scale = scales[seg];
+  const float scale = RAW ? 1.f : scales[seg];
 #pragma unroll
   for (int t = 0; t < NT; ++t) {
     const int token = t * 8 + lane % 4 * 2;
@@ -1136,19 +1144,23 @@ torch::Tensor gemv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t seco
   return out;
 }
 
-// x [M, K] or [3, M, K] BF16 and w [N, K] E4M3, three stacked matrices (rows from `first` and `second`) each with its
-// FP32 scale, 5 <= M <= 24, K a multiple of 256 -> [M, N] BF16 (`qkv_kernel`). Programmatic dependent launch as `gemv`.
+// x [M, K] or [S, M, K] BF16 and w [N, K], E4M3 with an FP32 scale a segment or BF16: one to three stacked matrices
+// (rows from `first` and `second`, N for none), 5 <= M <= 24, K a multiple of 256 -> [M, N] BF16 (`qkv_kernel`).
+// Programmatic dependent launch as `gemv`.
 torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t second, torch::Tensor scales) {
   check(x.is_cuda() && (x.dim() == 2 || x.dim() == 3) && x.is_contiguous() && x.scalar_type() == torch::kBFloat16, "x must be contiguous BF16 [(S,) M, K]");
   const int sets = x.dim() == 3 ? x.size(0) : 1, m = x.size(-2), k = x.size(-1), n = w.size(0);
-  check(w.dim() == 2 && w.is_contiguous() && w.scalar_type() == torch::kFloat8_e4m3fn && w.size(1) == k, "w must be contiguous E4M3 [N, K]");
-  check(0 < first && first < second && second < n && scales.scalar_type() == torch::kFloat32 && scales.is_contiguous() && scales.numel() == 3,
-        "w must be three stacked matrices, each with an FP32 scale");
-  check(m >= 5 && m <= 24 && k % kQkvK == 0 && (sets == 1 || sets == 3), "unexpected projection shape");
+  const bool fp8 = w.scalar_type() == torch::kFloat8_e4m3fn;
+  check(w.dim() == 2 && w.is_contiguous() && (fp8 || w.scalar_type() == torch::kBFloat16) && w.size(1) == k, "w must be contiguous E4M3 or BF16 [N, K]");
+  const int segments = 1 + (first < n) + (second < n);
+  check(0 < first && first <= second && second <= n && (sets == 1 || sets == segments), "the segments do not match w or x's sets");
+  check(!fp8 || (scales.scalar_type() == torch::kFloat32 && scales.is_contiguous() && scales.numel() == segments),
+        "an E4M3 matrix needs an FP32 scale a segment");
+  check(m >= 5 && m <= 24 && k % kQkvK == 0, "unexpected projection shape");
   auto out = torch::empty({m, n}, x.options());
   const auto* xp = reinterpret_cast<const uint16_t*>(x.data_ptr());
   const auto* wp = reinterpret_cast<const uint8_t*>(w.data_ptr());
-  const float* sp = scales.data_ptr<float>();
+  const float* sp = fp8 ? scales.data_ptr<float>() : nullptr;
   auto* op = reinterpret_cast<uint16_t*>(out.data_ptr());
   const int fi = first, si = second;
   cudaLaunchConfig_t cfg = {};
@@ -1161,13 +1173,17 @@ torch::Tensor qkv(torch::Tensor x, torch::Tensor w, int64_t first, int64_t secon
   cfg.attrs = attr;
   cfg.numAttrs = 1;
   const int64_t stride = sets > 1 ? static_cast<int64_t>(m) * k : 0;
+#define LAUNCH_QKV(NT_)                                                                                          \
+  C10_CUDA_CHECK(fp8 ? cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, false>, xp, wp, sp, op, m, k, n, fi, si, stride) \
+                     : cudaLaunchKernelEx(&cfg, qkv_kernel<NT_, true>, xp, wp, sp, op, m, k, n, fi, si, stride))
   if (m <= 8) {
-    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, qkv_kernel<1>, xp, wp, sp, op, m, k, n, fi, si, stride));
+    LAUNCH_QKV(1);
   } else if (m <= 16) {
-    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, qkv_kernel<2>, xp, wp, sp, op, m, k, n, fi, si, stride));
+    LAUNCH_QKV(2);
   } else {
-    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, qkv_kernel<3>, xp, wp, sp, op, m, k, n, fi, si, stride));
+    LAUNCH_QKV(3);
   }
+#undef LAUNCH_QKV
   return out;
 }
 
