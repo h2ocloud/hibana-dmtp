@@ -24,7 +24,9 @@ from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.inkling import config as c
 
 ATTENTION_BYTES = 1 << 30  # most FP32 logits one attention call materializes (rows are chunked to it)
-W3_ROWS = 128  # decode and verification calls up to this many rows run the 3-bit copies (`kernels.w3.MAX_ROWS`)
+W3_ROWS = 128  # decode and verification calls up to this many rows run the 3-bit q|gate and o (`kernels.w3.MAX_ROWS`)
+# ... and the 3-bit k and v up to this many: past it the FP8 matrices win (1024 x 2304 at 64 rows: 29 against 38 us)
+W3_KV_ROWS = 32
 
 
 def rms(x: torch.Tensor, weight: torch.Tensor | None = None, eps: float = c.RMS_NORM_EPS) -> torch.Tensor:
@@ -259,13 +261,17 @@ class Attention:
         from hibana.kernels.w3 import w3_linear
         q, kv = self.q_size, c.KV_SIZE
         xq, xk, xv = x[0], x[x.shape[0] // 2], x[-1]
-        if x.shape[0] == 1:
+        kv3 = x.shape[1] <= W3_KV_ROWS
+        if x.shape[0] == 1 and kv3:
             pq, pk, pv, pg = w3_linear(xq, self.w3["qkvg"]).split([q, kv, kv, q], -1)
         else:
             pq, pg = w3_linear(xq, self.w3["qg"]).split([q, q], -1)
-            pk, pv = w3_linear(xk, self.w3["k"]), w3_linear(xv, self.w3["v"])
+            if kv3:
+                pk, pv = w3_linear(xk, self.w3["k"]), w3_linear(xv, self.w3["v"])
         side = project(self.side, xq)
         pq = torch.cat([pq, side[:, :self.r_size], pg, side[:, self.r_size:]], -1)
+        if not kv3:  # the FP8 matrices, a full layer's taps under its keys and values
+            return pq, project(self.wk, xk), project(self.wv, xv)
         if self.taps is not None:
             pk, pv = (torch.cat([p, project(taps, xs)], -1) for p, taps, xs in zip((pk, pv), self.taps, (xk, xv)))
         return pq, pk, pv
