@@ -59,10 +59,10 @@ TARGET_SETTINGS = {
     # incoai's DFlash2 draft (a block of seven; HIBANA_PROPOSER=dspark drafts with the checkpoint's bundled DSpark),
     # text only. No layer is recurrent, so there is nothing to reconstruct: verification keeps each row's convolution
     # windows (snapshots)
-    # HIBANA_W3_DECODE=1 (no profile sets it) serves the published calibrated 3-bit experts; there are no nearest-rounded ones
+    # HIBANA_W3_DECODE=1 (fast, throughput) serves the published calibrated 3-bit checkpoint; there are no nearest-rounded copies
     "inkling": {"HIBANA_SERVICE": "hibana-inkling", "HIBANA_PORT": "30007", "HIBANA_PROPOSER": "dflash2", "HIBANA_SPEC": "7",
                 "HIBANA_VERIFY_STATE": "snapshots", "w3_calibrated_only": True, "w3_required": True,
-                "w3_fallback": "HIBANA_W3_DECODE=0 to serve the checkpoint's packed experts"},
+                "w3_fallback": "HIBANA_W3_DECODE=0 HIBANA_INKLING_TRUNK=fp8 to serve the FP8 trunk and the checkpoint's packed experts"},
 }
 # The recurrent-state formats each recurrence stores (HIBANA_SSM_STATE, cache/ssm_format.py): the per-window integer
 # formats on both, Mamba-2's FP16 with stochastic rounding.
@@ -147,6 +147,10 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
         # token streams 3.6 GB of weights instead of 5.4. GSM8K-200, four at a time: 95.5% against exact's 96.0%.
         # tools/lossy_gate.py --target inkling judges it, its first layer on the decode step.
         p["HIBANA_INKLING_TRUNK"] = "fp8"
+        # and the calibrated 3-bit checkpoint (docs/inkling.md#3-bit-checkpoint): the routed experts on every call, the
+        # attention projections in decode (k and v up to 32 rows). A decode token reads 2.27 GB instead of 3.59; h2h
+        # (18 prompts, greedy) 1 / 4 / 8 / 16 requests 98.3 -> 137.2, 191.3 -> 269.0, 267.5 -> 369.6, 403.4 -> 535.2.
+        p.update(HIBANA_W3_DECODE="1", HIBANA_INKLING_TRUNK="w3")
         # and expert sharing in decode and verification (lossy, Nemotron's selection): each row keeps its top 4 of 8
         # experts, and a call reads at most 12 a request and 48 in all. LiveCodeBench v6 (454 problems, sampled with
         # thinking on, 256K cap, 16 requests, 3 seeds) paired against exact: DSpark -0.66 points (95% -2.42 to +0.95),

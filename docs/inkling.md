@@ -12,7 +12,8 @@ hibana chat inkling
 It serves text only (the checkpoint's vision tower is not loaded) and drafts with incoai's DFlash2 draft
 ([DFlash2](#dflash2)), or with the checkpoint's bundled DSpark drafter (`HIBANA_PROPOSER=dspark`, [DSpark](#dspark)).
 `exact` serves the checkpoint's own weights and verifies every draft exactly; `fast` (the default) and `throughput`
-quantize the attention projections and the vocabulary head to FP8 at load, share experts within a budget ([expert
+serve the calibrated [3-bit checkpoint](#3-bit-checkpoint) (the routed experts, and the attention projections in
+decode), quantize the rest of the attention projections and the vocabulary head to FP8 at load, share experts within a budget ([expert
 sharing](#expert-sharing)) and accept sampled requests' drafts softly within a gate ([relaxed
 verification](#relaxed-verification)), and accept greedy requests' drafts within the target's top 2 and 0.5 logits;
 `throughput` decodes up to 16 requests together.
@@ -110,8 +111,8 @@ against 160 through cuBLAS's GEMV). A call's rows that route to one expert each 
 cache: with real verification routing (four rows of a request read about 19 distinct experts a visit) a call costs
 about its distinct experts' bytes, and grouping the rows by expert pays only from about 28 rows.
 
-The attention projections and the vocabulary head are the checkpoint's BF16 in `exact`. `HIBANA_INKLING_TRUNK=fp8`,
-which `fast` and `throughput` set, quantizes them at load (`TrunkLinear`, one scale a matrix): a decode token then
+The attention projections and the vocabulary head are the checkpoint's BF16 in `exact`. `HIBANA_INKLING_TRUNK=fp8`
+(and `w3`, which `fast` and `throughput` set, for prefill and the head) quantizes them at load (`TrunkLinear`, one scale a matrix): a decode token then
 streams 3.6 GB of weights instead of 5.4. Calls of up to four rows multiply the E4M3 matrices with the BF16
 activations in `gemv` (a visit's query, key and value in one launch); wider calls quantize the activations per call.
 On GSM8K (200 items, four at a time) `fast` scores 95.5% and `exact` 96.0%; quantizing the activations of every call
@@ -270,8 +271,9 @@ acceptance and no sharing:
 `model/inkling/config.py` and fetched like the other targets' copies ([calibration](w3-calibration.md)), carries
 calibrated 3-bit copies of the routed experts and of the attention projections (q|k|v|gate and o), in the W3 format
 of `kernels/w3.py`: fitted by GPTQ with Hessians summed over the three passes of each core layer, then distilled
-against the checkpoint (the model card describes the fit and its measurements). No profile serves them yet; there are
-no nearest-rounded copies, so without the checkpoint either setting refuses to start.
+against the checkpoint (the model card describes the fit and its measurements). `fast` and `throughput` serve both;
+there are no nearest-rounded copies, so without the checkpoint either setting refuses to start (`HIBANA_W3_DECODE=0
+HIBANA_INKLING_TRUNK=fp8` serves the FP8 trunk with the packed experts).
 
 - **Experts** (`HIBANA_W3_DECODE=1`): every call runs them, decode to prefill, on the W3 MoE kernel
   (`kernels/w3_moe.py`, its `InklingShape`: the softcapped activation in the fc1 epilogue), and the packed experts are
