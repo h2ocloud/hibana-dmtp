@@ -13,6 +13,7 @@ from pathlib import Path
 import torch
 
 from hibana.kernels.inkling_attention import attention  # noqa: F401 (re-exported: kernels.attention)
+from hibana.kernels.nf12 import Nf12
 
 _SRC = Path(__file__).resolve().parent / "csrc" / "inkling.cu"
 MOE_ROWS = 64  # calls up to this many rows (decode, verification) route with `route`
@@ -85,14 +86,19 @@ def route_logits(x: torch.Tensor, router: torch.Tensor) -> torch.Tensor:
     return _module().route_logits(x, router)
 
 
-def gemv(x: torch.Tensor, weight: torch.Tensor, first: int | None = None, second: int | None = None,
+def gemv(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None = None, second: int | None = None,
          scales: torch.Tensor | None = None) -> torch.Tensor:
     """x [M, K] BF16 (M <= GEMV_ROWS) and a matrix [N, K] -> x @ weight.T, BF16 [M, N], accumulated in FP32. The matrix
     may be up to three stacked ones, from rows `first` and `second`, each BF16 or E4M3 with its FP32 scale in
-    `scales`; with x [S, M, K] the second reads x[1] and the third x[2]."""
+    `scales`; with x [S, M, K] the second reads x[1] and the third x[2]. Or `weight` is a BF16 matrix's 12-bit copy
+    (`nf12.Nf12`, its stacked parts the segments): the BF16 matrix's result bit for bit, from three quarters of the bytes."""
+    if isinstance(weight, Nf12):
+        n, bounds = weight.out_features, (*weight.parts[:-1], 0, 0)
+        first, second = (bounds[0] if len(weight.parts) > 1 else n), (bounds[0] + bounds[1] if len(weight.parts) > 2 else n)
+        return _module().gemv(x, weight.packed, first, second, weight.scales, weight.escapes)
     n = weight.shape[0]
     return _module().gemv(x, weight, n if first is None else first, n if second is None else second,
-                          x.new_empty(0, dtype=torch.float32) if scales is None else scales)
+                          x.new_empty(0, dtype=torch.float32) if scales is None else scales, x.new_empty(0, dtype=torch.int16))
 
 
 def qkv(x: torch.Tensor, weight: torch.Tensor, first: int | None = None, second: int | None = None,
