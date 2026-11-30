@@ -42,9 +42,12 @@ def attn_res(blocks: list[torch.Tensor], partial: torch.Tensor, query: torch.Ten
     return torch.einsum("tnq,tnh->tqh", weights, stacked)
 
 
-# The sources whose arithmetic writes what the SSD tier stores (K/V, convolution windows, the drafter's context)
-KERNEL_SOURCES = tuple(Path(kernels.__file__).parent / name for name in
-                       ("csrc/inkling.cu", "inkling.py", "inkling_attention.py", "inkling_prefill.py", "inkling_dspark.py"))
+# The sources whose arithmetic writes what the SSD tier stores (K/V, convolution windows, the drafter's context): the
+# kernels, and the modules that dispatch them (call shapes, thresholds, the FP8 trunk's products)
+KERNEL_SOURCES = (tuple(Path(kernels.__file__).parent / name for name in
+                        ("csrc/inkling.cu", "inkling.py", "inkling_attention.py", "inkling_prefill.py", "inkling_dspark.py"))
+                  + tuple(Path(__file__).parent / name for name in ("model.py", "attention.py", "moe.py", "dspark.py"))
+                  + (Path(__file__).parents[1] / "flashnext" / "linear.py",))
 W3_SOURCES = tuple(Path(kernels.__file__).parent / name for name in ("csrc/w3_gemm.cu", "w3.py", "w3_moe.py"))
 
 
