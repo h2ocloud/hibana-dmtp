@@ -26,6 +26,7 @@ class TrunkLinear:
     weight: torch.Tensor  # [N, K] bf16, or float8_e4m3fn with `scale`
     scale: torch.Tensor | None = None  # [1, 1] fp32 weight scale (fp8 only)
     w3: object = None  # optional 3-bit decode copy (hibana.kernels.w3.W3Weight)
+    nf12: object = None  # optional lossless 12-bit copy of a BF16 matrix, which Inkling's decode reads (hibana.kernels.nf12.Nf12)
     shard: Shard = REPLICATED  # which part of the checkpoint's matrix this rank holds (its 3-bit copy loads the same)
 
     @classmethod
@@ -63,7 +64,8 @@ class TrunkLinear:
 
     @property
     def bytes(self) -> int:
-        return self.w3.bytes if self.w3 is not None else self.weight.numel() * self.weight.element_size()
+        copy = self.w3 if self.w3 is not None else self.nf12
+        return copy.bytes if copy is not None else self.weight.numel() * self.weight.element_size()
 
     def dequantize(self) -> torch.Tensor:
         return self.weight.float() * self.scale.float() if self.scale is not None else self.weight.float()

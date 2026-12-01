@@ -55,7 +55,7 @@ def arithmetic_identity(cfg) -> dict:
     """What the SSD store keys an Inkling server's stored prefixes by beyond the checkpoint: the trunk's format, expert
     sharing and the kernels' sources, each of which changes the K/V, convolution windows and drafter context a prefix
     leaves, so a server never restores another's."""
-    identity = {"trunk": cfg.inkling_trunk,
+    identity = {"trunk": "bf16" if cfg.inkling_trunk == "nf12" else cfg.inkling_trunk,  # nf12 computes what bf16 does
                 "kernels": hashlib.sha256(b"".join(p.read_bytes() for p in KERNEL_SOURCES)).hexdigest()[:16]}
     if cfg.w3_decode:  # the 3-bit experts' kernel (the checkpoint itself is `w3_identity`)
         identity["w3_kernels"] = hashlib.sha256(b"".join(p.read_bytes() for p in W3_SOURCES)).hexdigest()[:16]
@@ -238,7 +238,8 @@ class Inkling:
         self.target = target
         self.eos = int(target.load_model_config(snap)["eos_token_id"])
         self.w3_identity = None
-        # bf16 | fp8: the attention projections and the head; w3: fp8, decode calls on the 3-bit attention copies
+        # bf16 | fp8: the attention projections and the head; nf12: bf16, decode calls on its lossless 12-bit copies;
+        # w3: fp8, decode calls on the 3-bit attention copies
         self.precision = "fp8" if cfg.inkling_trunk == "w3" else cfg.inkling_trunk
         # HIBANA_W3_DECODE with HIBANA_W3_CHECKPOINT: the calibrated 3-bit routed experts serve every call (moe.py)
         calibrated = None
@@ -276,6 +277,8 @@ class Inkling:
         self.output_query = get("attn_res.output_query").float().view(1, c.HIDDEN_SIZE).contiguous()
         self.final_norm = get("norm.weight").float().contiguous()
         self.lm_head = padded_linear(get("unembed.weight")[:target.vocab_size], self.precision)
+        # No empty_cache after nf12's packing: released, its scratch grew the pools and the drafter's load check then
+        # failed on a busy host (the pool plan's margin, not the format)
         w.close()
         if self.device.type == "cuda":
             torch.cuda.synchronize()
