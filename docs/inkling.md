@@ -116,12 +116,12 @@ cache: with real verification routing (four rows of a request read about 19 dist
 about its distinct experts' bytes, and grouping the rows by expert pays only from about 28 rows.
 
 `HIBANA_INKLING_TRUNK=nf12` keeps the BF16 trunk and adds a lossless 12-bit copy of each projection and of the head
-(`kernels/nf12.py`: NyoomFloat12, Liberman et al.), which `gemv` reads instead: one power-of-two scale a matrix
+(`kernels/nf12.py`: NyoomFloat12, Liberman et al.), which `gemv` and `qkv` read instead: one power-of-two scale a matrix
 puts almost every exponent in a window of 16, whose upper four bits are then constant and not stored, and a group of
-eight values with one outside the window is kept as it was in a side buffer. The kernel rebuilds the BF16 values in
+eight values with one outside the window is kept as it was in a side buffer. The kernels rebuild the BF16 values in
 registers, so the outputs are the BF16 trunk's bit for bit, from three quarters of the bytes and in about three
-quarters of the time; a copy that does not decode to its matrix refuses to load. Wider calls and prefill read the BF16
-matrices, which stay resident beside the copies.
+quarters of the time; a copy that does not decode to its matrix refuses to load. Calls past `QKV_ROWS` rows and prefill
+read the BF16 matrices, which stay resident beside the copies.
 
 The attention projections and the vocabulary head are the checkpoint's BF16 in `exact`. `HIBANA_INKLING_TRUNK=fp8`
 (and `w3`, which `fast` and `throughput` set, for prefill and the head) quantizes them at load (`TrunkLinear`, one scale a matrix): a decode token then

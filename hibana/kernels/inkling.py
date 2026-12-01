@@ -101,14 +101,20 @@ def gemv(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None = None,
                           x.new_empty(0, dtype=torch.float32) if scales is None else scales, x.new_empty(0, dtype=torch.int16))
 
 
-def qkv(x: torch.Tensor, weight: torch.Tensor, first: int | None = None, second: int | None = None,
+def qkv(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None = None, second: int | None = None,
         scales: torch.Tensor | None = None) -> torch.Tensor:
     """`gemv` of GEMV_ROWS + 1 to QKV_ROWS rows on the tensor cores, activations kept BF16: x [M, K] or [S, M, K] and
     one to three stacked matrices [N, K] (K a multiple of 256; rows from `first` and `second`), BF16 or E4M3 with
-    their `scales` -> BF16 [M, N]. Its sums differ from `gemv`'s and cuBLAS's in FP32's order."""
+    their `scales`, or a BF16 matrix's 12-bit copy (its parts the segments; the matrix's bits) -> BF16 [M, N]. Its
+    sums differ from `gemv`'s and cuBLAS's in FP32's order."""
+    if isinstance(weight, Nf12):
+        n = weight.out_features
+        first = weight.parts[0] if len(weight.parts) > 1 else n
+        second = first + weight.parts[1] if len(weight.parts) > 2 else n
+        return _module().qkv(x, weight.packed, first, second, weight.scales, weight.escapes)
     n = weight.shape[0]
     return _module().qkv(x, weight, n if first is None else first, n if second is None else second,
-                         x.new_empty(0, dtype=torch.float32) if scales is None else scales)
+                         x.new_empty(0, dtype=torch.float32) if scales is None else scales, x.new_empty(0, dtype=torch.int16))
 
 
 def combine(down: torch.Tensor, where: torch.Tensor | None, weights: torch.Tensor) -> torch.Tensor:

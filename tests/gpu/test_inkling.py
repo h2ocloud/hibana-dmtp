@@ -337,7 +337,7 @@ def test_nf12_projections_are_the_bf16_ones(index, sets):
     """HIBANA_INKLING_TRUNK=nf12: decode calls read the projections' lossless 12-bit copies (`kernels/nf12.py`) and
     give the BF16 matrices' outputs bit for bit, at every row count `gemv` takes: a visit's query, key and value in
     one launch (three inputs or one) and the output projection; the vocabulary head with a row of outliers, whose
-    groups come from the side buffer. Wider calls keep the BF16 matrices."""
+    groups come from the side buffer. The same holds past `gemv`'s rows, where both run `qkv`."""
     from hibana.kernels import nf12
     from hibana.model.inkling.attention import Attention, project
     w = layer_weights(index)
@@ -360,8 +360,9 @@ def test_nf12_projections_are_the_bf16_ones(index, sets):
         a = torch.randn((rows, plain.q_size), generator=gen).to(torch.bfloat16).to(DEVICE)
         assert torch.equal(project(packed.wo, a, packed.wo12).view(torch.int16), project(plain.wo, a).view(torch.int16))
         assert torch.equal(kernels.gemv(x[0], head12).view(torch.int16), kernels.gemv(x[0], head).view(torch.int16))
-    wide = torch.randn((kernels.GEMV_ROWS + 1, plain.q_size), generator=gen).to(torch.bfloat16).to(DEVICE)
-    assert torch.equal(project(packed.wo, wide, packed.wo12).view(torch.int16), project(plain.wo, wide).view(torch.int16))
+    for rows in (kernels.GEMV_ROWS + 1, 16, kernels.QKV_ROWS, kernels.QKV_ROWS + 1):  # the last: cuBLAS on the BF16 matrix
+        wide = torch.randn((rows, plain.q_size), generator=gen).to(torch.bfloat16).to(DEVICE)
+        assert torch.equal(project(packed.wo, wide, packed.wo12).view(torch.int16), project(plain.wo, wide).view(torch.int16))
 
 
 @pytest.mark.parametrize("index, sets, rows", [(7, 3, 8), (11, 3, 4), (11, 1, 2), (7, 1, 40), (11, 3, 96)])  # 40, 96: FP8 k and v
@@ -619,18 +620,26 @@ def test_qkv_matches_the_projections_in_fp64(rows, sets):
 def test_qkv_reads_a_bf16_trunk(rows, sets):
     """`kernels.qkv` on BF16 matrices (`exact`'s trunk): the stacked query, key and value, each segment reading its own
     input set, and a single matrix as the output projection's (one segment, a partial last tile), against the
-    projections in FP64 from the same BF16 weights and inputs."""
+    projections in FP64 from the same BF16 weights and inputs. Their 12-bit copies (a scale a segment, outliers and
+    padding rows escaped) give the same bits."""
     from hibana.kernels import inkling as kernels
+    from hibana.kernels import nf12
     gen = torch.Generator().manual_seed(rows * 10 + sets)
     sizes = (6560, 1056, 1056)
-    w = (torch.randn((sum(sizes), H), generator=gen) * 0.02).to(torch.bfloat16).to(DEVICE)
+    w = torch.randn((sum(sizes), H), generator=gen) * 0.02
+    w[6560:] *= 8  # the keys and values at another magnitude: another scale in the copy
+    w.view(-1)[torch.randint(0, w.numel(), (4096,), generator=gen)] *= 2.0 ** 10  # outside any window: escaped groups
+    w[6540:6560] = 0  # padding rows
+    w = w.to(torch.bfloat16).to(DEVICE)
     nq, nk = sizes[0], sizes[1]
     x = torch.randn((sets, rows, H), generator=gen).to(torch.bfloat16).to(DEVICE)
     got = kernels.qkv(x if sets == 3 else x[0], w, nq, nq + nk)
     want = torch.cat([x[min(i, sets - 1)].double() @ part.T for i, part in enumerate(w.double().split(sizes))], dim=1)
     assert ((got.double() - want).abs().max() / want.abs().max()).item() < 0.01  # BF16 output: 2^-8 relative a value
     assert cosine(got, want) > 0.99999
+    assert torch.equal(kernels.qkv(x if sets == 3 else x[0], nf12.checked(w, sizes)).view(torch.int16), got.view(torch.int16))
     single = w[:2320].contiguous()  # 72 tiles and a half
     got, want = kernels.qkv(x[0], single), x[0].double() @ single.double().T
     assert ((got.double() - want).abs().max() / want.abs().max()).item() < 0.01
     assert cosine(got, want) > 0.99999
+    assert torch.equal(kernels.qkv(x[0], nf12.checked(single)).view(torch.int16), got.view(torch.int16))
