@@ -668,14 +668,19 @@ def _mix_part(Rows, stride, Prev, Taps, Add, Residual, States, Queries, row, col
 
 @triton.jit
 def _mix_out(Weight, Mixed, src, a, scale, row, rows, cols, H: tl.constexpr, Q: tl.constexpr, QP: tl.constexpr, NORMED: tl.constexpr):
+    """Stores the mixes' run of columns -> [QP] each normalized mix's largest |value| there (as stored, BF16)."""
     query = tl.arange(0, QP)
+    peaks = tl.zeros((QP,), tl.float32)
     for i in tl.static_range(Q):
         mixed = tl.sum(tl.sum(tl.where(query[:, None] == i, a, 0.0), 0)[:, None] * src, 0)
         at = (i * rows + row) * H + cols
         if NORMED:
-            tl.store(Mixed + at, (mixed * tl.sum(tl.where(query == i, scale, 0.0), 0) * tl.load(Weight + i * H + cols)).to(tl.bfloat16))
+            value = (mixed * tl.sum(tl.where(query == i, scale, 0.0), 0) * tl.load(Weight + i * H + cols)).to(tl.bfloat16)
+            tl.store(Mixed + at, value)
+            peaks = tl.where(query == i, tl.max(tl.abs(value.to(tl.float32)), 0), peaks)
         else:
             tl.store(Mixed + at, mixed)
+    return peaks
 
 
 @triton.jit
@@ -690,9 +695,9 @@ def _mix_square(src, a, Q: tl.constexpr, QP: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=['count', 'rows'])
-def _mix(Rows, stride, Prev, Taps, Add, Residual, States, Queries, Weight, Mixed, count, rows, H: tl.constexpr, SLOTS: tl.constexpr, Q: tl.constexpr,
-         S: tl.constexpr, QP: tl.constexpr, CONV: tl.constexpr, ADD: tl.constexpr, NORMED: tl.constexpr, EPS: tl.constexpr,
-         MAIN: tl.constexpr, TAIL: tl.constexpr):
+def _mix(Rows, stride, Prev, Taps, Add, Residual, States, Queries, Weight, Mixed, Peaks, count, rows, H: tl.constexpr, SLOTS: tl.constexpr,
+         Q: tl.constexpr, S: tl.constexpr, QP: tl.constexpr, CONV: tl.constexpr, ADD: tl.constexpr, NORMED: tl.constexpr, PEAKS: tl.constexpr,
+         EPS: tl.constexpr, MAIN: tl.constexpr, TAIL: tl.constexpr):
     # the row's sources stay in registers, as a power-of-two run of columns and its tail (2,304 = 2,048 + 256), from
     # their one read to the mixes: a 1,678-token prefill's 120 mixes take 39 ms, 46 with passes that re-read them
     row = tl.program_id(0).to(tl.int64)
@@ -714,21 +719,26 @@ def _mix(Rows, stride, Prev, Taps, Add, Residual, States, Queries, Weight, Mixed
         if TAIL:
             square += _mix_square(src2, a, Q, QP)
         scale = tl.rsqrt(square / H + EPS)
-    _mix_out(Weight, Mixed, src, a, scale, row, rows, main, H, Q, QP, NORMED)
+    peaks = _mix_out(Weight, Mixed, src, a, scale, row, rows, main, H, Q, QP, NORMED)
     if TAIL:
-        _mix_out(Weight, Mixed, src2, a, scale, row, rows, tail, H, Q, QP, NORMED)
+        peaks = tl.maximum(peaks, _mix_out(Weight, Mixed, src2, a, scale, row, rows, tail, H, Q, QP, NORMED))
+    if PEAKS:  # each mix's row maximum: the FP8 projections it feeds quantize without a pass for it (`TrunkLinear`)
+        query = tl.arange(0, QP)
+        tl.store(Peaks + query * rows + row, peaks, query < Q)
 
 
 def mix(states: torch.Tensor, count: int, queries: torch.Tensor, weight: torch.Tensor | None, *, own: torch.Tensor | None = None,
         rows: torch.Tensor | None = None, prev: torch.Tensor | None = None, taps: torch.Tensor | None = None,
-        add: torch.Tensor | None = None):
+        add: torch.Tensor | None = None, peaks: torch.Tensor | None = None):
     """Prefill's sublayer inputs: for each of `queries` [Q, H] (FP32, Q <= 4) the softmax mix, by that query, of the
     rows' first `count` normalized block states (states [T, slots, H] FP32) and the RMS norm of their own vector.
     The own vector is `own` [T, H] (BF16 or FP32), or the convolution of a hidden stream joined to its residual
     (`rows`, `prev` and `taps` as `conv`'s, plus `add` when given), which is then returned too, FP32.
     -> [Q, T, H]: each mix RMS-normalized through its row of `weight` [Q, H] as BF16, or FP32 as it is without one;
-    with a convolution, (that, the residual [T, H])."""
+    with a convolution, (that, the residual [T, H]). With `weight`, `peaks` [Q, T] FP32 receives each normalized row's
+    largest |value| (the block maxima `TrunkLinear` quantizes from)."""
     t, slots, h = states.shape
+    assert peaks is None or (weight is not None and peaks.shape == (queries.shape[0], t) and peaks.is_contiguous())
     q = queries.shape[0]
     conv = rows is not None
     if conv:
@@ -740,9 +750,10 @@ def mix(states: torch.Tensor, count: int, queries: torch.Tensor, weight: torch.T
         main = 1 << (h.bit_length() - 1)
         _mix[(t,)](rows if conv else dummy, rows.stride(0) if conv else 0, prev if conv else dummy, dummy if taps is None else taps,
                    (add if conv else own) if (own is not None or add is not None) else dummy,
-                   dummy if residual is None else residual, states, queries, queries if weight is None else weight, out, count, t,
-                   H=h, SLOTS=slots, Q=q, S=triton.next_power_of_2(count + 1), QP=triton.next_power_of_2(q), CONV=conv,
-                   ADD=add is not None, NORMED=weight is not None, EPS=1e-6, MAIN=main, TAIL=h - main, num_warps=4)
+                   dummy if residual is None else residual, states, queries, queries if weight is None else weight, out,
+                   dummy if peaks is None else peaks, count, t, H=h, SLOTS=slots, Q=q, S=triton.next_power_of_2(count + 1),
+                   QP=triton.next_power_of_2(q), CONV=conv, ADD=add is not None, NORMED=weight is not None, PEAKS=peaks is not None,
+                   EPS=1e-6, MAIN=main, TAIL=h - main, num_warps=4)
     return out if residual is None else (out, residual)
 
 
@@ -755,8 +766,8 @@ def _gate_merged(x, m, low, Forget, Gain, cols, rank, R: tl.constexpr):
 
 
 @triton.jit
-def _gate_rows(X, Message, Down, Forget, Gain, Weight, Y, rows, gate, first, H: tl.constexpr, R: tl.constexpr, SHARED: tl.constexpr,
-               EPS: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr):
+def _gate_rows(X, Message, Down, Forget, Gain, Weight, Y, Peaks, rows, gate, first, H: tl.constexpr, R: tl.constexpr, SHARED: tl.constexpr,
+               PEAKS: tl.constexpr, EPS: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr):
     r = (first + tl.arange(0, BM)).to(tl.int64)
     valid = (r < rows)[:, None]
     xs = X + ((r if SHARED else gate * rows + r) * H)[:, None]
@@ -793,36 +804,43 @@ def _gate_rows(X, Message, Down, Forget, Gain, Weight, Y, rows, gate, first, H: 
         square += tl.sum(merged * merged, 1)
     scale = tl.rsqrt(square / H + EPS)[:, None]
     ys = Y + ((gate * rows + r) * H)[:, None]
+    peak = tl.zeros((BM,), tl.float32)
     for k in range(0, H, BK):
         x = tl.load(xs + k + cols[None, :], valid, other=0.0)
         m = tl.load(ms + k + cols[None, :], valid, other=0.0)
         merged = _gate_merged(x, m, low, forget, gain, k + cols, rank, R)
         weight = tl.load(Weight + gate * H + k + cols)[None, :]
-        tl.store(ys + k + cols[None, :], (merged * scale * weight).to(tl.bfloat16), valid)
+        value = (merged * scale * weight).to(tl.bfloat16)
+        tl.store(ys + k + cols[None, :], value, valid)
+        peak = tl.maximum(peak, tl.max(tl.abs(value.to(tl.float32)), 1))
+    if PEAKS:  # each row's largest |output|, for the FP8 projections it feeds
+        tl.store(Peaks + gate * rows + r, peak, r < rows)
 
 
 @triton.jit(do_not_specialize=['rows', 'tasks'])
-def _gate(X, Message, Down, Forget, Gain, Weight, Y, rows, tasks, H: tl.constexpr, R: tl.constexpr, SHARED: tl.constexpr, EPS: tl.constexpr,
-          BM: tl.constexpr, BK: tl.constexpr):
+def _gate(X, Message, Down, Forget, Gain, Weight, Y, Peaks, rows, tasks, H: tl.constexpr, R: tl.constexpr, SHARED: tl.constexpr,
+          PEAKS: tl.constexpr, EPS: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr):
     # a fixed set of programs walks the (gate, row block) tasks, each block's four passes over its rows back to back
     blocks = tl.cdiv(rows, BM)
     for task in range(tl.program_id(0), tasks, tl.num_programs(0)):
-        _gate_rows(X, Message, Down, Forget, Gain, Weight, Y, rows, (task // blocks).to(tl.int64), (task % blocks) * BM, H, R, SHARED, EPS, BM, BK)
+        _gate_rows(X, Message, Down, Forget, Gain, Weight, Y, Peaks, rows, (task // blocks).to(tl.int64), (task % blocks) * BM, H, R, SHARED,
+                   PEAKS, EPS, BM, BK)
 
 
 def gate(x: torch.Tensor, message: torch.Tensor, down: torch.Tensor, forget: torch.Tensor, gain: torch.Tensor, weight: torch.Tensor,
-         eps: float) -> torch.Tensor:
+         eps: float, peaks: torch.Tensor | None = None) -> torch.Tensor:
     """G message gates and the RMS norm of the sublayer each feeds, one launch: message [G, T, H] FP32; x [G, T, H] or,
     one input for every gate, [1, T, H]; down [G, R, 2 H], forget and gain [G, H, R] BF16; weight [G, H] FP32.
     -> BF16 [G, T, H]: rms((1 - tanh(forget low)) x + tanh(gain low) message) * weight, low = BF16(down [rms(x), rms(message)])."""
     g, t, h = message.shape
+    assert peaks is None or (peaks.shape == (g, t) and peaks.is_contiguous())  # each output row's largest |value|
     out = torch.empty((g, t, h), dtype=torch.bfloat16, device=x.device)
     if t:
         # blocks of 16 rows walked by two programs an SM: 1.18 ms for a sliding layer's three gates over 1,678 tokens,
         # 1.38 with a program a block, 2.24 as two batched products between a norm and a merge kernel
         tasks = g * triton.cdiv(t, 16)
-        _gate[(min(tasks, 96),)](x, message, down, forget, gain, weight, out, t, tasks, H=h, R=down.shape[1], SHARED=x.shape[0] != g, EPS=eps,
-                                 BM=16, BK=256, num_warps=8, num_stages=1)
+        _gate[(min(tasks, 96),)](x, message, down, forget, gain, weight, out, out if peaks is None else peaks, t, tasks, H=h, R=down.shape[1],
+                                 SHARED=x.shape[0] != g, PEAKS=peaks is not None, EPS=eps, BM=16, BK=256, num_warps=8, num_stages=1)
     return out
 
 
@@ -842,9 +860,9 @@ def _fp8_rows(ptr, offsets, mask, D: tl.constexpr):
 
 
 @triton.jit
-def _queries(PQ, QScale, RScale, Proj, Positions, Qout, Rel, STRIDE: tl.constexpr, H: tl.constexpr, D: tl.constexpr, R: tl.constexpr,
+def _queries(PQ, QScale, RScale, Proj, Positions, Qout, Rout, STRIDE: tl.constexpr, H: tl.constexpr, D: tl.constexpr, R: tl.constexpr,
              E: tl.constexpr, CLIP_Q: tl.constexpr, CLIP_R: tl.constexpr, TAU: tl.constexpr, FLOOR: tl.constexpr, ALPHA: tl.constexpr,
-             HP: tl.constexpr, BE: tl.constexpr):
+             HP: tl.constexpr, TABLE: tl.constexpr, BE: tl.constexpr):
     t = tl.program_id(0).to(tl.int64)
     head = tl.arange(0, HP)
     live = head < H
@@ -860,35 +878,45 @@ def _queries(PQ, QScale, RScale, Proj, Positions, Qout, Rel, STRIDE: tl.constexp
     r = tl.load(PQ + t * STRIDE + H * D + head[:, None] * R + j[None, :], live[:, None], other=0.0).to(tl.float32)
     r *= tl.load(RScale + head[:, None] * R + j[None, :], live[:, None], other=0.0)
     r = (r * (tl.minimum(CLIP_R / (tl.sqrt(tl.sum(r * r, 1)) + 1e-6), 1.0) * tau)[:, None]).to(tl.bfloat16)
-    for start in range(0, E, BE):  # the bias by backward distance: the relative states through their projection
-        e = start + tl.arange(0, BE)
-        bias = tl.dot(r, tl.load(Proj + j[:, None] * E + e[None, :]))
-        tl.store(Rel + (t * H + head[:, None]) * E + e[None, :], bias.to(tl.bfloat16), live[:, None])
+    if TABLE:  # the bias by backward distance: the relative states through their projection
+        for start in range(0, E, BE):
+            e = start + tl.arange(0, BE)
+            bias = tl.dot(r, tl.load(Proj + j[:, None] * E + e[None, :]))
+            tl.store(Rout + (t * H + head[:, None]) * E + e[None, :], bias.to(tl.bfloat16), live[:, None])
+    else:  # the relative states themselves: `attention` forms each key block's bias
+        tl.store(Rout + (t * H + head[:, None]) * R + j[None, :], r, live[:, None])
 
 
 def queries(pq: torch.Tensor, q_scale: torch.Tensor, r_scale: torch.Tensor, proj: torch.Tensor, positions: torch.Tensor | None,
-            clip_q: float, clip_r: float, floor: float, alpha: float) -> tuple[torch.Tensor, torch.Tensor]:
+            clip_q: float, clip_r: float, floor: float, alpha: float, table: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
     """The attention's query side from the query projection pq [T, >= 24 x (128 + 16)] BF16 (queries, then relative
-    states): q = clip(q x q_scale) and the relative bias clip(r x r_scale) @ proj [16, extent], both scaled by
-    tau(position) in a full-attention layer (`positions` [T] int64, else None). One launch for the PyTorch chain of
-    scales, norms and the bias product. -> (q BF16 [T, 24, 128], bias BF16 [T, 24, extent])."""
+    states): q = clip(q x q_scale) and the relative states r = clip(r x r_scale), both scaled by tau(position) in a
+    full-attention layer (`positions` [T] int64, else None), and with `table` the bias r @ proj [16, extent] by
+    distance. One launch for the PyTorch chain of scales, norms and the bias product.
+    -> (q BF16 [T, 24, 128], the bias BF16 [T, 24, extent], or without `table` r BF16 [T, 24, 16] for `attention`
+    to form each key block's bias itself)."""
     t = pq.shape[0]
     heads, dim = q_scale.shape
     rank, extent = proj.shape
     q = torch.empty((t, heads, dim), dtype=torch.bfloat16, device=pq.device)
-    rel = torch.empty((t, heads, extent), dtype=torch.bfloat16, device=pq.device)
+    rel = torch.empty((t, heads, extent if table else rank), dtype=torch.bfloat16, device=pq.device)
     if t:
-        _queries[(t,)](pq, q_scale, r_scale, proj, pq if positions is None else positions, q, rel, STRIDE=pq.shape[1], H=heads, D=dim, R=rank,
-                       E=extent, CLIP_Q=clip_q, CLIP_R=clip_r, TAU=positions is not None, FLOOR=floor, ALPHA=alpha,
-                       HP=triton.next_power_of_2(heads), BE=256, num_warps=4)
+        _queries[(t,)](pq, q_scale, r_scale, proj, pq if positions is None else positions, q, rel, STRIDE=pq.shape[1], H=heads, D=dim,
+                       R=rank, E=extent, CLIP_Q=clip_q, CLIP_R=clip_r, TAU=positions is not None, FLOOR=floor, ALPHA=alpha,
+                       HP=triton.next_power_of_2(heads), TABLE=table, BE=256, num_warps=4)
     return q, rel
 
 
 @triton.jit
-def _attention_block(q, m_i, l_i, acc, K, V, Rel, Index, n, hi, kv_head, row, valid, pos, k_start, qk_scale, H: tl.constexpr, G: tl.constexpr,
-                     D: tl.constexpr, E: tl.constexpr, WINDOW: tl.constexpr, FP8: tl.constexpr, BLOCK_N: tl.constexpr, NEAR: tl.constexpr):
+def _attention_block(q, m_i, l_i, acc, K, V, rel, Proj, Scratch, Index, n, hi, kv_head, row, valid, pos, pos0, k_start, qk_scale,
+                     H: tl.constexpr, G: tl.constexpr, D: tl.constexpr, E: tl.constexpr, R: tl.constexpr, WINDOW: tl.constexpr,
+                     FP8: tl.constexpr, BLOCK_N: tl.constexpr, WP: tl.constexpr, TABLE: tl.constexpr, NEAR: tl.constexpr):
     """One key block through the online softmax. Far (NEAR False): every key visible to every row and at least E
-    behind it, so no mask and no bias."""
+    behind it, so no mask and no bias. Near: the bias read from `queries`' table (TABLE: `rel` points at the rows'
+    table rows), or rel @ proj for the WP distances the block's keys are behind the tile's rows (from `pos0`, the
+    tile's first position, back to its last key): the product the table holds (the same BF16 product and rounding),
+    written to the program's `Scratch` rows and read back by each row's distances (the per-row shift a matrix
+    product cannot do)."""
     LOG2E: tl.constexpr = 1.4426950408889634
     offs = tl.arange(0, D)
     keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -904,7 +932,20 @@ def _attention_block(q, m_i, l_i, acc, K, V, Rel, Index, n, hi, kv_head, row, va
         visible = (behind >= 0) & key_valid[None, :]
         if WINDOW > 0:
             visible &= behind < WINDOW
-        bias = tl.load(Rel + row[:, None] * E + behind, mask=visible & (behind < E) & valid[:, None], other=0.0)
+        if TABLE:
+            bias = tl.load(rel + behind, mask=visible & (behind < E) & valid[:, None], other=0.0)
+        else:
+            first = pos0 - (k_start + n * BLOCK_N + BLOCK_N - 1)  # the window's smallest distance
+            j = tl.arange(0, R)
+            PART: tl.constexpr = WP if WP < 128 else 128  # a column run at a time: each column's product is its own
+            for part in tl.static_range(WP // PART):
+                w = part * PART + tl.arange(0, PART)
+                dist = first + w
+                proj = tl.load(Proj + j[:, None] * E + dist[None, :], mask=((dist >= 0) & (dist < E))[None, :], other=0.0)
+                tl.store(Scratch + w[None, :], tl.dot(rel, proj).to(tl.bfloat16))
+            tl.debug_barrier()
+            bias = tl.load(Scratch + behind - first, mask=visible & (behind < E) & valid[:, None], other=0.0)
+            tl.debug_barrier()  # every row has read the window before the next block's overwrites it
         s = tl.where(visible, s + bias.to(tl.float32) * LOG2E, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
@@ -923,9 +964,10 @@ def _attention_block(q, m_i, l_i, acc, K, V, Rel, Index, n, hi, kv_head, row, va
 
 
 @triton.jit(do_not_specialize=['tokens', 'keys_total', 'q_start', 'k_start'])
-def _attention(Q, K, V, Rel, PQ, Index, Out, tokens, keys_total, q_start, k_start, scale, STRIDE: tl.constexpr, GATE: tl.constexpr,
-               SINK: tl.constexpr, H: tl.constexpr, G: tl.constexpr, D: tl.constexpr, E: tl.constexpr, WINDOW: tl.constexpr, FP8: tl.constexpr,
-               BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+def _attention(Q, K, V, Rel, Proj, Scratch, PQ, Index, Out, Peaks, tokens, keys_total, q_start, k_start, scale, STRIDE: tl.constexpr,
+               GATE: tl.constexpr, SINK: tl.constexpr, H: tl.constexpr, G: tl.constexpr, D: tl.constexpr, E: tl.constexpr, R: tl.constexpr,
+               WINDOW: tl.constexpr, FP8: tl.constexpr, PEAKS: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+               WP: tl.constexpr, TABLE: tl.constexpr):
     TOKENS: tl.constexpr = BLOCK_M // G
     LOG2E: tl.constexpr = 1.4426950408889634
     first = tl.program_id(0) * TOKENS
@@ -953,31 +995,44 @@ def _attention(Q, K, V, Rel, PQ, Index, Out, tokens, keys_total, q_start, k_star
     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
     l_i = tl.zeros([BLOCK_M], tl.float32)
     acc = tl.zeros([BLOCK_M, D], tl.float32)
+    if TABLE:  # the rows of the bias table
+        rel = Rel + row[:, None] * E
+    else:  # the rows' relative states
+        rel = tl.load(Rel + row[:, None] * R + tl.arange(0, R)[None, :], mask=valid[:, None], other=0.0)
+    program = tl.program_id(0) * tl.num_programs(1) + kv_head
+    scratch = Scratch + (program * BLOCK_M + rows).to(tl.int64)[:, None] * WP  # this program's bias window rows
+    pos0 = q_start + first
     # a full-attention tile at 32k keys spends over 90% of its blocks here: without the bias gather and masks a chunk
     # of 2,048 tokens over 32,000 keys took 18.5 ms against 23.8 (FP8 pool, BF16 queries), 14.7 against 37.3 (BF16)
     for n in range(lo, far):
-        m_i, l_i, acc = _attention_block(q, m_i, l_i, acc, K, V, Rel, Index, n, hi, kv_head, row, valid, pos, k_start, scale * LOG2E,
-                                         H, G, D, E, WINDOW, FP8, BLOCK_N, False)
+        m_i, l_i, acc = _attention_block(q, m_i, l_i, acc, K, V, rel, Proj, scratch, Index, n, hi, kv_head, row, valid, pos, pos0, k_start,
+                                         scale * LOG2E, H, G, D, E, R, WINDOW, FP8, BLOCK_N, WP, TABLE, False)
     for n in range(far, tl.cdiv(hi, BLOCK_N)):
-        m_i, l_i, acc = _attention_block(q, m_i, l_i, acc, K, V, Rel, Index, n, hi, kv_head, row, valid, pos, k_start, scale * LOG2E,
-                                         H, G, D, E, WINDOW, FP8, BLOCK_N, True)
+        m_i, l_i, acc = _attention_block(q, m_i, l_i, acc, K, V, rel, Proj, scratch, Index, n, hi, kv_head, row, valid, pos, pos0, k_start,
+                                         scale * LOG2E, H, G, D, E, R, WINDOW, FP8, BLOCK_N, WP, TABLE, True)
     # the sink takes its share of the softmax, then the output gate
     mine = PQ + tok.to(tl.int64) * STRIDE  # the row's query projection: its sink logit and output gate
     sink = tl.load(mine + SINK + head, mask=valid, other=0.0).to(tl.float32) * LOG2E
     total = l_i + tl.exp2(sink - tl.where(m_i == float("-inf"), 0.0, m_i))
     gate = tl.load(mine[:, None] + GATE + head[:, None] * D + offs[None, :], mask=valid[:, None], other=0.0).to(tl.float32)
-    out = acc / total[:, None] * _sigmoid(gate)
-    tl.store(Out + row[:, None] * D + offs[None, :], out.to(tl.bfloat16), mask=valid[:, None])
+    out = (acc / total[:, None] * _sigmoid(gate)).to(tl.bfloat16)
+    tl.store(Out + row[:, None] * D + offs[None, :], out, mask=valid[:, None])
+    if PEAKS:  # the tile's largest |output| (padding rows excluded), for the output projection's FP8 input
+        peak = tl.max(tl.max(tl.where(valid[:, None], tl.abs(out.to(tl.float32)), 0.0), 1), 0)
+        tl.store(Peaks + tl.program_id(0) * tl.num_programs(1) + kv_head, peak)
 
 
-def attention(q: torch.Tensor, rel: torch.Tensor, pq: torch.Tensor, gate_at: int, sink_at: int, k: torch.Tensor, v: torch.Tensor,
-              index: torch.Tensor, q_start: int, k_start: int, window: int | None, scale: float) -> torch.Tensor:
+def attention(q: torch.Tensor, rel: torch.Tensor, proj: torch.Tensor, pq: torch.Tensor, gate_at: int, sink_at: int, k: torch.Tensor,
+              v: torch.Tensor, index: torch.Tensor, q_start: int, k_start: int, window: int | None, scale: float, peaks: bool = False):
     """One sequence's prefill attention, scores never written out: q [T, 24, 128] BF16 for the tokens at positions
-    q_start ..; rel [T, 24, extent] BF16, the bias by backward distance; pq [T, width] BF16, the rows' query
+    q_start ..; the bias by backward distance d < extent: rel [T, 24, extent] BF16, `queries`' table, or with rel
+    [T, 24, 16] (its relative states) rel @ proj[:, d] (proj [16, extent] BF16), formed per key block for the distances
+    it needs; pq [T, width] BF16, the rows' query
     projection, which holds each head's output gate (128 values from column `gate_at`; its sigmoid multiplies the
     output) and sink logit (from `sink_at`). Key j is the token at position k_start + j, at row index[j] (int32) of k
     and v [rows, 8, 128], BF16 or E4M3. A row attends the keys up to its own position, the last `window` of them in a
-    sliding-window layer; the sink logit joins the softmax and its share is dropped. -> BF16 [T, 24, 128].
+    sliding-window layer; the sink logit joins the softmax and its share is dropped. -> BF16 [T, 24, 128], and with
+    `peaks` also its tiles' largest |values| (FP32, one a tile: the block maxima `TrunkLinear` quantizes from).
 
     A tile of up to 42 tokens (their three query heads of one KV head) streams its key blocks through two tensor-core
     products with an online softmax between, as vLLM's SM12x attention does (see THIRD_PARTY_NOTICES.md)."""
@@ -992,13 +1047,31 @@ def attention(q: torch.Tensor, rel: torch.Tensor, pq: torch.Tensor, gate_at: int
         fp8 = k.dtype == torch.float8_e4m3fn
         far = not window and q_start - k_start >= 16384
         block_n, stages = (128, 2) if fp8 else (64, 2) if far else (128, 1)
+        warps = 8 if block_m >= 128 else 4
         if block_m < 128:
             block_n, stages = 32, 2
-        _attention[(triton.cdiv(tokens, block_m // group), k.shape[1])](
-            q, k, v, rel, pq, index, out, tokens, index.shape[0], q_start, k_start, scale, STRIDE=pq.shape[1], GATE=gate_at, SINK=sink_at,
-            H=heads, G=group, D=dim, E=rel.shape[2], WINDOW=window or 0, FP8=fp8,
-            BLOCK_M=block_m, BLOCK_N=block_n, num_warps=8 if block_m >= 128 else 4, num_stages=stages)
-    return out
+        elif fp8:
+            # 8,192-token chunks of E4M3 keys, one Spark (the outputs bit-identical: each row's key blocks are the same):
+            # a sliding visit runs fastest in tiles of 21 tokens with three stages (4.6 -> 3.6 ms at any context), a full
+            # one with three stages once 2,048 keys precede the chunk (16K: 36.2 -> 27.6 ms, 56K: 112.5 -> 78.1; at 0
+            # keys two stages, 7.8 against 8.1); larger tiles of 85 tokens were slower (fewer key reads, more spills)
+            if window:
+                block_m, stages = 64, 3
+            elif q_start - k_start >= 2048:
+                stages = 3
+        grid = (triton.cdiv(tokens, block_m // group), k.shape[1])
+        tiles = torch.empty(grid[0] * grid[1], dtype=torch.float32, device=q.device) if peaks else None
+        table = rel.shape[2] == proj.shape[1]
+        # a near key block's distances to the tile's rows span its keys and the tile's tokens: each program's window
+        width = triton.next_power_of_2(block_m // group + block_n - 1)
+        scratch = rel if table else torch.empty((grid[0] * grid[1] * block_m, width), dtype=torch.bfloat16, device=q.device)
+        _attention[grid](
+            q, k, v, rel, proj, scratch, pq, index, out, out if tiles is None else tiles, tokens, index.shape[0], q_start, k_start, scale,
+            STRIDE=pq.shape[1], GATE=gate_at, SINK=sink_at, H=heads, G=group, D=dim, E=proj.shape[1], R=rel.shape[2], WINDOW=window or 0,
+            FP8=fp8, PEAKS=peaks, BLOCK_M=block_m, BLOCK_N=block_n, WP=width, TABLE=table, num_warps=warps, num_stages=stages)
+    elif peaks:
+        tiles = torch.zeros(1, dtype=torch.float32, device=q.device)
+    return (out, tiles) if peaks else out
 
 
 @triton.jit

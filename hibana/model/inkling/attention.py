@@ -336,8 +336,11 @@ class Attention:
         pq = self.query(xq)
         gate_at, sink_at = self.q_size + self.r_size, 2 * self.q_size + self.r_size
         if fused:  # one launch: the scales, clips, tau and the bias product
+            # a sliding layer's attention forms its keys' bias itself (every key block of its window takes it): the bias
+            # table's write and read cost more than the product; a full layer keeps the table (most of its key
+            # blocks are past the bias's extent, and its tiles have no room for the product's window)
             q, rel = prefill.queries(pq, self.q_scale, self.r_scale, self.rel_proj, None if self.local else positions,
-                                     c.QK_CLIP, c.REL_CLIP, c.LOG_SCALING_FLOOR, c.LOG_SCALING_ALPHA)
+                                     c.QK_CLIP, c.REL_CLIP, c.LOG_SCALING_FLOOR, c.LOG_SCALING_ALPHA, table=not self.local)
         else:
             q, r, gate, sink = pq[:, :sink_at + heads].split([self.q_size, self.r_size, self.q_size, heads], dim=-1)
             q = l2_clip(q.reshape(t, heads, dim).float() * self.q_scale, c.QK_CLIP)
@@ -357,6 +360,7 @@ class Attention:
             v = dynamic_conv(v[:, :c.KV_SIZE].contiguous(), self.v_taps, v[:, c.KV_SIZE:c.KV_SIZE + taps], layout, visit, "v", rms_eps=c.RMS_NORM_EPS)
         k, v = k.view(t, c.NUM_KV_HEADS, dim), v.view(t, c.NUM_KV_HEADS, dim)
         gated = torch.empty_like(q)
+        peaks = [] if fused and self.wo.scale is not None else None  # an FP8 output projection quantizes from the tiles' maxima
         for seq in layout.seqs:
             rows = slice(seq.row, seq.row + seq.count)
             if kv_pool is None or seq.pages is None:  # the forward's own rows are the keys
@@ -369,12 +373,19 @@ class Attention:
             if fused:
                 if index is None:
                     index = torch.arange(seq.count, dtype=torch.int32, device=q.device)
-                gated[rows] = prefill.attention(q[rows], rel[rows], pq[rows], gate_at, sink_at, keys.view(-1, c.NUM_KV_HEADS, dim),
-                                                values.view(-1, c.NUM_KV_HEADS, dim), index.to(torch.int32).contiguous(), seq.start, first,
-                                                window, dim ** -0.5)
+                out = prefill.attention(q[rows], rel[rows], self.rel_proj, pq[rows], gate_at, sink_at, keys.view(-1, c.NUM_KV_HEADS, dim),
+                                        values.view(-1, c.NUM_KV_HEADS, dim), index.to(torch.int32).contiguous(), seq.start, first,
+                                        window, dim ** -0.5, peaks=peaks is not None)
+                if peaks is not None:
+                    out, tiles = out
+                    peaks.append(tiles)
+                gated[rows] = out
                 continue
             if index is not None:
                 keys, values = keys[index.long(), 0].to(xq.dtype), values[index.long(), 0].to(xq.dtype)
             attn = relative_attention(q[rows], rel[rows], sink[rows], keys, values, positions[rows], first, window)
             gated[rows] = (attn * torch.sigmoid(gate[rows].reshape(-1, heads, dim).float())).to(xq.dtype)
-        return self.wo(gated.view(t, self.q_size))
+        x = gated.view(t, self.q_size)
+        if peaks:
+            x._hibana_amax_parts = peaks[0] if len(peaks) == 1 else torch.cat(peaks)
+        return self.wo(x)

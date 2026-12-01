@@ -107,11 +107,12 @@ class Layer:
                 for name, stacked in zip(names, self.gate_stack):
                     setattr(g, name, stacked[i])
 
-    def gate(self, x: torch.Tensor, message: torch.Tensor, first: int, weight: torch.Tensor) -> torch.Tensor:
+    def gate(self, x: torch.Tensor, message: torch.Tensor, first: int, weight: torch.Tensor, peaks: torch.Tensor | None = None) -> torch.Tensor:
         """Prefill's message gates `first` .. `first + G` on FP32 inputs: message [G, T, H]; x [G, T, H], or [1, T, H]
-        when the gates share an input. -> BF16 [G, T, H], each merge through its row of `weight`'s RMS norm, one launch."""
+        when the gates share an input. -> BF16 [G, T, H], each merge through its row of `weight`'s RMS norm, one launch
+        (with each output row's largest |value| in `peaks` [G, T] when given)."""
         gates = slice(first, first + message.shape[0])
-        return prefill.gate(x, message, *(t[gates] for t in self.gate_stack), weight, c.RMS_NORM_EPS)
+        return prefill.gate(x, message, *(t[gates] for t in self.gate_stack), weight, c.RMS_NORM_EPS, peaks)
 
     def forward(self, hidden: torch.Tensor, blocks: list[torch.Tensor], messages: torch.Tensor | None, positions: torch.Tensor,
                 layout: Layout, visit: int, kv_pool) -> torch.Tensor:
@@ -166,6 +167,15 @@ def decode_visit(layer: Layer, hidden: torch.Tensor, states: torch.Tensor, count
     return kernels.conv(layer.moe(x, layout.rows, layout.steps), layer.mlp_taps, offset=c.CONV_STREAMS["mlp"][0], residual=residual, **conv)
 
 
+def with_peaks(x: torch.Tensor, peaks: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
+    """x [Q, T, H] unbound, each part carrying its rows' largest |values| (peaks [Q, T]) for `TrunkLinear`."""
+    parts = x.unbind(0)
+    if peaks is not None:
+        for part, peak in zip(parts, peaks):
+            part._hibana_amax_parts = peak
+    return parts
+
+
 def conv_mix(x: torch.Tensor, taps: torch.Tensor, layout: Layout, visit: int, stream: str, add: torch.Tensor | None, states: torch.Tensor,
              count: int, queries: torch.Tensor, weight: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
     """A hidden stream's convolution joined to its residual and, in the same launch, the mix that reads it
@@ -183,14 +193,20 @@ def prefill_visit(layer: Layer, hidden: torch.Tensor, states: torch.Tensor, coun
                   layout: Layout, visit: int, kv_pool) -> torch.Tensor:
     """`Layer.forward` for prefill rows with its sublayer inputs, convolutions and residuals on kernels. `states` as
     `decode_visit`'s; `message` [4, T, H] FP32, the layer's four messages, in the passes after the first."""
+    # with an FP8 trunk the sublayer inputs' producers also store each row's largest |value|: the projections quantize
+    # from them without a pass of their own, and a sliding layer's three read one E4M3 copy (`TrunkLinear`)
+    fp8 = layer.attn.query.scale is not None
     if layer.attn_query is None:
         x = kernels.rms(hidden, layer.attn_norms[0])
         inputs = (x, x, x)
     elif message is None:
-        mixed = prefill.mix(states, count, layer.attn_query, layer.attn_norms, own=hidden)
-        inputs = (mixed[0],) * 3 if layer.local else mixed.unbind(0)
+        peaks = torch.empty((layer.attn_query.shape[0], hidden.shape[0]), device=hidden.device) if fp8 else None
+        inputs = with_peaks(prefill.mix(states, count, layer.attn_query, layer.attn_norms, own=hidden, peaks=peaks), peaks)
+        inputs = (inputs[0],) * 3 if layer.local else inputs
     else:
-        inputs = layer.gate(prefill.mix(states, count, layer.attn_query, None, own=hidden), message[:3], 0, layer.attn_norms).unbind(0)
+        peaks = torch.empty((3, hidden.shape[0]), device=hidden.device) if fp8 else None
+        mixed = prefill.mix(states, count, layer.attn_query, None, own=hidden)
+        inputs = with_peaks(layer.gate(mixed, message[:3], 0, layer.attn_norms, peaks), peaks)
     attn = layer.attn.forward(*inputs, positions, layout, visit, kv_pool)
     if layer.boundary:
         kernels.rms(hidden, into=states, slot=count)
