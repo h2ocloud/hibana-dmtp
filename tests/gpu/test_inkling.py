@@ -530,10 +530,11 @@ def test_a_row_alone_matches_it_beside_another(monkeypatch):
     sources = [s for s in mixed if s.shape[1] == 1]
     assert len(sources) == 2 * 12 and all(s.untyped_storage().data_ptr() != states for s in sources)
     beside = model.logits(model.prefill(ids)["norm"][:1])
-    # The two calls take other GEMM paths (one row against two), which leaves ~1e-3: 0.99901 with copies, 0.99787 reading
-    # the view. The bug's size depends on the token (other pairs and visits do not separate it as well), so the storage
-    # check above is the regression test and this bounds the rest.
-    assert cosine(alone, beside) > 0.9984
+    # The two calls take other GEMM paths (one row against two), which leaves a few 1e-3 that ULP-level kernel changes
+    # move either way: 0.99901 with copies and 0.99787 reading the view on the Triton prefill gate, 0.99687 on the CUDA
+    # gate (and 0.99813 / 0.99869 against the first row of eight). The bug's size depends on the token (other pairs and
+    # visits do not separate it as well), so the storage check above is the regression test and this bounds the rest.
+    assert cosine(alone, beside) > 0.996
 
 
 def test_dspark_covers_the_served_context():

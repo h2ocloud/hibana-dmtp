@@ -757,91 +757,14 @@ def mix(states: torch.Tensor, count: int, queries: torch.Tensor, weight: torch.T
     return out if residual is None else (out, residual)
 
 
-@triton.jit
-def _gate_merged(x, m, low, Forget, Gain, cols, rank, R: tl.constexpr):
-    """[BM, BK] (1 - tanh(forget)) x + tanh(gain) m at `cols`, the two gates read from the rank-R `low` [BM, R] BF16."""
-    forget = tl.dot(low, tl.load(Forget + cols[None, :] * R + rank[:, None]))
-    gain = tl.dot(low, tl.load(Gain + cols[None, :] * R + rank[:, None]))
-    return (1.0 - libdevice.tanh(forget)) * x + libdevice.tanh(gain) * m
-
-
-@triton.jit
-def _gate_rows(X, Message, Down, Forget, Gain, Weight, Y, Peaks, rows, gate, first, H: tl.constexpr, R: tl.constexpr, SHARED: tl.constexpr,
-               PEAKS: tl.constexpr, EPS: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr):
-    r = (first + tl.arange(0, BM)).to(tl.int64)
-    valid = (r < rows)[:, None]
-    xs = X + ((r if SHARED else gate * rows + r) * H)[:, None]
-    ms = Message + ((gate * rows + r) * H)[:, None]
-    cols = tl.arange(0, BK)
-    rank = tl.arange(0, R)
-    # the rows' RMS of x and of the message, then the gates' rank-R read of the normalized pair (BF16 operands, the
-    # result rounded to BF16 as the BF16 product returns it)
-    sx = tl.zeros((BM,), tl.float32)
-    sm = tl.zeros((BM,), tl.float32)
-    for k in range(0, H, BK):
-        x = tl.load(xs + k + cols[None, :], valid, other=0.0)
-        m = tl.load(ms + k + cols[None, :], valid, other=0.0)
-        sx += tl.sum(x * x, 1)
-        sm += tl.sum(m * m, 1)
-    rx = tl.rsqrt(sx / H + EPS)[:, None]
-    rm = tl.rsqrt(sm / H + EPS)[:, None]
-    down = Down + gate * R * 2 * H + rank[None, :] * (2 * H)
-    low = tl.zeros((BM, R), tl.float32)
-    for k in range(0, H, BK):
-        x = tl.load(xs + k + cols[None, :], valid, other=0.0)
-        m = tl.load(ms + k + cols[None, :], valid, other=0.0)
-        low = tl.dot((x * rx).to(tl.bfloat16), tl.load(down + k + cols[:, None]), low)
-        low = tl.dot((m * rm).to(tl.bfloat16), tl.load(down + H + k + cols[:, None]), low)
-    low = low.to(tl.bfloat16)
-    # the merge, twice: once for its RMS, once to write it normalized
-    forget = Forget + gate * H * R
-    gain = Gain + gate * H * R
-    square = tl.zeros((BM,), tl.float32)
-    for k in range(0, H, BK):
-        x = tl.load(xs + k + cols[None, :], valid, other=0.0)
-        m = tl.load(ms + k + cols[None, :], valid, other=0.0)
-        merged = _gate_merged(x, m, low, forget, gain, k + cols, rank, R)
-        square += tl.sum(merged * merged, 1)
-    scale = tl.rsqrt(square / H + EPS)[:, None]
-    ys = Y + ((gate * rows + r) * H)[:, None]
-    peak = tl.zeros((BM,), tl.float32)
-    for k in range(0, H, BK):
-        x = tl.load(xs + k + cols[None, :], valid, other=0.0)
-        m = tl.load(ms + k + cols[None, :], valid, other=0.0)
-        merged = _gate_merged(x, m, low, forget, gain, k + cols, rank, R)
-        weight = tl.load(Weight + gate * H + k + cols)[None, :]
-        value = (merged * scale * weight).to(tl.bfloat16)
-        tl.store(ys + k + cols[None, :], value, valid)
-        peak = tl.maximum(peak, tl.max(tl.abs(value.to(tl.float32)), 1))
-    if PEAKS:  # each row's largest |output|, for the FP8 projections it feeds
-        tl.store(Peaks + gate * rows + r, peak, r < rows)
-
-
-@triton.jit(do_not_specialize=['rows', 'tasks'])
-def _gate(X, Message, Down, Forget, Gain, Weight, Y, Peaks, rows, tasks, H: tl.constexpr, R: tl.constexpr, SHARED: tl.constexpr,
-          PEAKS: tl.constexpr, EPS: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr):
-    # a fixed set of programs walks the (gate, row block) tasks, each block's four passes over its rows back to back
-    blocks = tl.cdiv(rows, BM)
-    for task in range(tl.program_id(0), tasks, tl.num_programs(0)):
-        _gate_rows(X, Message, Down, Forget, Gain, Weight, Y, Peaks, rows, (task // blocks).to(tl.int64), (task % blocks) * BM, H, R, SHARED,
-                   PEAKS, EPS, BM, BK)
-
-
 def gate(x: torch.Tensor, message: torch.Tensor, down: torch.Tensor, forget: torch.Tensor, gain: torch.Tensor, weight: torch.Tensor,
          eps: float, peaks: torch.Tensor | None = None) -> torch.Tensor:
     """G message gates and the RMS norm of the sublayer each feeds, one launch: message [G, T, H] FP32; x [G, T, H] or,
     one input for every gate, [1, T, H]; down [G, R, 2 H], forget and gain [G, H, R] BF16; weight [G, H] FP32.
     -> BF16 [G, T, H]: rms((1 - tanh(forget low)) x + tanh(gain low) message) * weight, low = BF16(down [rms(x), rms(message)])."""
-    g, t, h = message.shape
-    assert peaks is None or (peaks.shape == (g, t) and peaks.is_contiguous())  # each output row's largest |value|
-    out = torch.empty((g, t, h), dtype=torch.bfloat16, device=x.device)
-    if t:
-        # blocks of 16 rows walked by two programs an SM: 1.18 ms for a sliding layer's three gates over 1,678 tokens,
-        # 1.38 with a program a block, 2.24 as two batched products between a norm and a merge kernel
-        tasks = g * triton.cdiv(t, 16)
-        _gate[(min(tasks, 96),)](x, message, down, forget, gain, weight, out, out if peaks is None else peaks, t, tasks, H=h, R=down.shape[1],
-                                 SHARED=x.shape[0] != g, PEAKS=peaks is not None, EPS=eps, BM=16, BK=256, num_warps=8, num_stages=1)
-    return out
+    from hibana.kernels.inkling import _module  # the CUDA kernel (csrc/inkling.cu `prefill_gate`)
+    assert peaks is None or (peaks.shape == message.shape[:2] and peaks.is_contiguous())  # each output row's largest |value|
+    return _module().prefill_gate(x, message, down, forget, gain, weight, eps, message.new_empty(0) if peaks is None else peaks)
 
 
 @triton.jit
