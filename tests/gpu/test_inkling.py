@@ -561,3 +561,44 @@ def chat_ids(text: str) -> list[int]:
     from hibana.tokenizer import SnapshotTokenizer
     tok = SnapshotTokenizer(checkpoint())
     return tok.encode("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>" + text + "<|end_message|>")
+
+
+@pytest.mark.parametrize("sets", [1, 3])
+@pytest.mark.parametrize("rows", [5, 8, 9, 16, 17, 24])
+def test_qkv_matches_the_projections_in_fp64(rows, sets):
+    """`kernels.qkv` (decode's 5-24-row query, key and value on an E4M3 trunk) against the three projections in FP64
+    from the same E4M3 weights and BF16 inputs, a full-attention layer's shapes (key and value with their taps' rows,
+    1,056): every segment reads its own input set and its own scale, partial 8-row groups and output tiles included."""
+    from hibana.kernels import inkling as kernels
+    gen = torch.Generator().manual_seed(rows * 10 + sets)
+    nq, nk = 6560, 1056
+    sizes = (nq, nk, nk)
+    w = (torch.randn((sum(sizes), H), generator=gen) * 16).to(torch.float8_e4m3fn).to(DEVICE)
+    scales = torch.tensor([0.002, 0.003, 0.001], device=DEVICE)
+    x = torch.randn((sets, rows, H), generator=gen).to(torch.bfloat16).to(DEVICE)
+    got = kernels.qkv(x if sets == 3 else x[0], w, nq, nq + nk, scales)
+    parts = w.double().split(sizes)
+    want = torch.cat([x[min(i, sets - 1)].double() @ part.T * float(s) for i, (part, s) in enumerate(zip(parts, scales))], dim=1)
+    assert ((got.double() - want).abs().max() / want.abs().max()).item() < 0.01  # BF16 output: 2^-8 relative a value
+    assert cosine(got, want) > 0.99999
+
+
+@pytest.mark.parametrize("rows, sets", [(5, 1), (8, 3), (16, 1), (17, 3), (24, 3)])
+def test_qkv_reads_a_bf16_trunk(rows, sets):
+    """`kernels.qkv` on BF16 matrices (`exact`'s trunk): the stacked query, key and value, each segment reading its own
+    input set, and a single matrix as the output projection's (one segment, a partial last tile), against the
+    projections in FP64 from the same BF16 weights and inputs."""
+    from hibana.kernels import inkling as kernels
+    gen = torch.Generator().manual_seed(rows * 10 + sets)
+    sizes = (6560, 1056, 1056)
+    w = (torch.randn((sum(sizes), H), generator=gen) * 0.02).to(torch.bfloat16).to(DEVICE)
+    nq, nk = sizes[0], sizes[1]
+    x = torch.randn((sets, rows, H), generator=gen).to(torch.bfloat16).to(DEVICE)
+    got = kernels.qkv(x if sets == 3 else x[0], w, nq, nq + nk)
+    want = torch.cat([x[min(i, sets - 1)].double() @ part.T for i, part in enumerate(w.double().split(sizes))], dim=1)
+    assert ((got.double() - want).abs().max() / want.abs().max()).item() < 0.01  # BF16 output: 2^-8 relative a value
+    assert cosine(got, want) > 0.99999
+    single = w[:2320].contiguous()  # 72 tiles and a half
+    got, want = kernels.qkv(x[0], single), x[0].double() @ single.double().T
+    assert ((got.double() - want).abs().max() / want.abs().max()).item() < 0.01
+    assert cosine(got, want) > 0.99999

@@ -63,6 +63,8 @@ def project(linear: TrunkLinear, x: torch.Tensor) -> torch.Tensor:
     BF16, where `TrunkLinear`'s GEMV quantizes them to E4M3)."""
     if linear.w3 is None and x.dim() == 2 and x.shape[0] <= kernels.GEMV_ROWS:
         return kernels.gemv(x.contiguous(), linear.weight, scales=None if linear.scale is None else linear.scale.reshape(1))
+    if linear.w3 is None and linear.scale is None and x.dim() == 2 and x.shape[0] <= kernels.QKV_ROWS and linear.in_features % 256 == 0:
+        return kernels.qkv(x.contiguous(), linear.weight)  # a BF16 matrix past `gemv`'s rows: still at the read's cost
     return linear(x)
 
 
@@ -295,6 +297,9 @@ class Attention:
             pq, pk, pv = self._decode_w3(x)
         elif t <= kernels.GEMV_ROWS:
             p = kernels.gemv(x if sets == 3 else x[0], self.qkv, nq, nq + nk, self.qkv_scales)
+            pq, pk, pv = p[:, :nq], p[:, nq:nq + nk], p[:, nq + nk:]
+        elif t <= kernels.QKV_ROWS:  # one launch on the tensor cores, the stacked BF16 or E4M3 matrix
+            p = kernels.qkv(x if sets == 3 else x[0], self.qkv, nq, nq + nk, self.qkv_scales)
             pq, pk, pv = p[:, :nq], p[:, nq:nq + nk], p[:, nq + nk:]
         else:
             pq, pk, pv = project(self.query, x[0]), project(self.wk, x[sets // 2]), project(self.wv, x[-1])
