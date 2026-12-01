@@ -200,11 +200,11 @@ def prefill_visit(layer: Layer, hidden: torch.Tensor, states: prefill.States, co
         x = kernels.rms(hidden, layer.attn_norms[0])
         inputs = (x, x, x)
     elif message is None:
-        peaks = torch.empty((layer.attn_query.shape[0], hidden.shape[0]), device=hidden.device) if fp8 else None
+        peaks = torch.empty((layer.attn_query.shape[0], hidden.shape[0]), dtype=torch.float32, device=hidden.device) if fp8 else None
         inputs = with_peaks(prefill.mix(states, count, layer.attn_query, layer.attn_norms, own=hidden, peaks=peaks), peaks)
         inputs = (inputs[0],) * 3 if layer.local else inputs
     else:
-        peaks = torch.empty((3, hidden.shape[0]), device=hidden.device) if fp8 else None
+        peaks = torch.empty((3, hidden.shape[0]), dtype=torch.float32, device=hidden.device) if fp8 else None
         mixed = prefill.mix(states, count, layer.attn_query, None, own=hidden)
         inputs = with_peaks(layer.gate(mixed, message[:3], 0, layer.attn_norms, peaks), peaks)
     attn = layer.attn.forward(*inputs, positions, layout, visit, kv_pool)

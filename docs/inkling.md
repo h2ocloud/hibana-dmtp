@@ -47,9 +47,9 @@ visit to its layer and pass): a visit is what holds per-request state.
 | `attention.py` | Projections, convolutions, prefill's relative-position attention, decode's on the kernels |
 | `moe.py` | The router and the experts: a pair at a time for decode, grouped by expert for prefill |
 | `dspark.py` | The bundled DSpark drafter: its block forward, context K/V and recurrent head |
-| `kernels/inkling.py`, `kernels/csrc/inkling.cu` | The decode and verification kernels |
+| `kernels/inkling.py`, `kernels/csrc/inkling.cu` | The decode and verification kernels, and prefill's message gates, block states and sliding-window attention |
 | `kernels/inkling_attention.py` | Decode and verification attention on the tensor cores, and the drafter's |
-| `kernels/inkling_prefill.py` | Prefill's kernels: attention, grouped experts, convolutions, message gates; every call's expert products |
+| `kernels/inkling_prefill.py` | Prefill's kernels: full-attention layers' attention, grouped experts, convolutions, mixes; every call's expert products |
 | `kernels/inkling_dspark.py` | The drafter's kernels: low-row projections, norms and rotation, the recurrent head's gate and vocabulary step |
 | `proposers/dspark.py` | The drafter's adapter to the speculative driver |
 
@@ -69,19 +69,23 @@ Two paths compute a layer visit, and `tests/gpu/test_inkling.py` holds both to `
 PyTorch operators:
 
 - **Prefill** runs `prefill_visit` over each sequence's pages, tensor-core products with one kernel for each pass
-  between them (`kernels/inkling_prefill.py`). Attention's query side (scales, clips, the position's logarithm and
-  the relative bias) is one launch and each of the key and value streams one more (convolution, then the clip or
-  the norm per head); the attention itself is a flash-attention kernel over the sequence's pages: tiles of 42
-  tokens stream their key blocks through the two products with an online softmax, the relative bias, the sink and
-  the output gate, and no score is written out. The router is one launch (scores, top 8, weights) and a second
-  sorts the (token, expert) pairs by expert on the GPU, without a host sync; each projection is one launch over all
-  experts on the tensor cores' block-scaled product, the quantized rows against the checkpoint's packed weights
-  (the first reads each token's quantized row where its pairs need it), with one kernel for the activation and its
-  quantization and one for the tokens' weighted sums. A sublayer's inputs are one launch (`mix`), which for the MLP
-  also convolves the attention stream and joins its residual; the message gates are one more (`gate`: the
-  normalized pair, its rank-64 read, the merge and the norm). Cold real text prefills at about 4,000 tokens/s
-  (2,000 tokens) and 3,800 (9,000) in 2,048-token chunks, over half of it in the experts: every chunk streams all
-  128 experts of all 48 visits, whatever its length. Prefill runs eagerly.
+  between them (`kernels/inkling_prefill.py`, `csrc/inkling.cu`), in 2,048-token chunks, or 8,192 for a request
+  prefilling with nothing decoding. Each of the key and value streams is one launch (convolution, then the clip or
+  the norm per head), which on the E4M3 pool writes its rows into their pages. There a sliding layer's attention is
+  one CUDA kernel (`prefill_swa`: FlashAttention-2 on mma.sync, 21-token tiles, the queries scaled and clipped from
+  the query projection, each key block's relative bias formed in the kernel, the sink and the output gate); a full
+  layer's is a Triton flash-attention kernel after one launch for its query side (scales, clips, the position's
+  logarithm and the bias table). No score is written out. The router is one launch (scores, top 8, weights) and a second sorts the
+  (token, expert) pairs by expert on the GPU, without a host sync; each projection is one launch over all experts on
+  the tensor cores' block-scaled product, the quantized rows against the checkpoint's packed weights, the NVFP4 up
+  projection writing the activation itself from 2,048 tokens a chunk, and one kernel for the tokens' weighted sums.
+  The block states are kept as BF16 rows with their RMS scales. A sublayer's inputs are one launch (`mix`), which
+  for the MLP also convolves the attention stream and joins its residual; the message gates are one more (the CUDA
+  `prefill_gate`, a cluster of four blocks per 16 rows: the normalized pair, its rank-64 read, the merge and the
+  norm). With the FP8 trunk these kernels also write their rows' largest values, which the projections quantize
+  from. BF16 projections run on cuBLASLt. Cold prefill (spark-bench longctx, one Spark) runs at about 5,700 /
+  5,600 / 4,000 tokens/s at 8K / 32K / 128K in `exact`, about 5,700 / 5,450 / 3,900 in `fast`. Prefill runs
+  eagerly.
 - **Decode and verification** (one row a request, or the pending token and its drafts; in CUDA graphs) run
   `decode_visit` on the kernels of `csrc/inkling.cu`, about 20 launches a visit: `mix` (the block attention
   residual, the message gate, the RMS norm), the projections, `prep` (queries, relative logits, convolved keys and
@@ -295,12 +299,12 @@ HIBANA_INKLING_TRUNK=fp8` serves the FP8 trunk with the packed experts).
 The 3-bit experts hold 9.3 GiB against the packed ones' 12.4. Loaded weights take 11.3 GiB with the 3-bit experts
 and 11.7 with the attention copies too, against 16.6, and a decode token reads 3.00 and 2.27 GB instead of 3.59. One
 layer's routed experts, the same routing, after an L2 flush: at 1 to 256 rows 1.4-1.6x faster than the packed NVFP4
-experts and 2.1-3.0x faster than the MXFP8 ones (layers 20-23), from about 180 GB/s at one row to 220 at 64; at
-2,048 rows, a prefill chunk, 0.87x and 1.33x. A 2,048-token real-text chunk with the FP8 trunk prefills in 472 ms
-against 463; cold prefill on `fast` (best of three) is 4,087 / 3,996 / 3,939 tokens/s with the packed experts at
-2,000 / 9,000 / 17,000 tokens and 4,222 / 3,885 / 3,878 with the 3-bit ones. Prefill's W3 expert products run at
-about 63 TFLOPS, a quarter of the GB10's `mma.sync` E4M3 rate (244): the wide pass holds 255 registers a thread
-and spills.
+experts and 2.1-3.0x faster than the MXFP8 ones (layers 20-23), from about 180 GB/s at one row to 220 at 64. In
+prefill (layer 8, real routing) the 3-bit experts take 3.75 ms against the NVFP4 ones' 4.19 at 2,048 rows and 12.76
+against 10.52 at 8,192, a solo chunk: their wide passes stage each warp's weights in shared memory beside the rows
+and run at about 111 and 84 TFLOPS (up and down projections at 8,192 rows), under half the GB10's `mma.sync` E4M3
+rate (244), since each 32-group's two scales are applied in software. Cold prefill on `fast` (spark-bench longctx,
+one Spark) is about 5,700 / 5,450 / 3,900 tokens/s at 8K / 32K / 128K.
 
 Served on one GB10 over the 18 h2h prompts (as [DSpark](#dspark)'s table; one run each), `fast` for 1 and 4
 requests and `throughput` for 8 and 16, one build:

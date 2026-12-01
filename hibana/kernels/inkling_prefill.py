@@ -696,12 +696,14 @@ def conv(rows: torch.Tensor, prev: torch.Tensor, taps: torch.Tensor, dynamic: to
     E4M3, written to each row's page instead (-> None)."""
     t, c = rows.shape
     assert rows.stride(1) == 1 and prev.shape == (3, c) and prev.is_contiguous()
-    assert pool is None or (add is None and pool[0].dtype == torch.float8_e4m3fn and pool[0].is_contiguous())
+    assert pool is None or (add is None and pool[0].dtype == torch.float8_e4m3fn and pool[0].is_contiguous() and pool[0].shape[1] == 1
+                            and pool[1].is_contiguous())
     out = pool[0] if pool is not None else torch.empty((t, c), dtype=out_dtype, device=rows.device)
     if t:
         post, limit = (1, clip) if clip is not None else (2, rms_eps) if rms_eps is not None else (0, 0.0)
         # key streams (clipped heads) in blocks of two heads: 8,192 rows of C 1,024 295 -> 142 us (sliding), 320 -> 140
-        # (full, dynamic taps), bit-identical; value and MLP streams stay at 1,024 (other sizes within 4 %)
+        # (full, dynamic taps), each head's sum of squares in another order; value and MLP streams stay at 1,024 (other
+        # sizes within 4 %)
         block = 256 if post == 1 else 1024
         _conv[(t, triton.cdiv(c, block))](rows, rows.stride(0), prev, taps, taps if dynamic is None else dynamic, rows if add is None else add, out,
                                           taps if pool is None else pool[1], C=c, HEAD=128, DYNAMIC=dynamic is not None, ADD=add is not None,
@@ -1043,7 +1045,8 @@ def _attention(Q, K, V, Rel, Proj, Scratch, PQ, Index, Out, Peaks, tokens, keys_
 
 
 def attention(q: torch.Tensor, rel: torch.Tensor, proj: torch.Tensor, pq: torch.Tensor, gate_at: int, sink_at: int, k: torch.Tensor,
-              v: torch.Tensor, index: torch.Tensor, q_start: int, k_start: int, window: int | None, scale: float, peaks: bool = False):
+              v: torch.Tensor, index: torch.Tensor, q_start: int, k_start: int, window: int | None, scale: float, peaks: bool = False,
+              proj_t: torch.Tensor | None = None):
     """One sequence's prefill attention, scores never written out: q [T, 24, 128] BF16 for the tokens at positions
     q_start ..; the bias by backward distance d < extent: rel [T, 24, extent] BF16, `queries`' table, or with rel
     [T, 24, 16] (its relative states) rel @ proj[:, d] (proj [16, extent] BF16), formed per key block for the distances
@@ -1053,6 +1056,7 @@ def attention(q: torch.Tensor, rel: torch.Tensor, proj: torch.Tensor, pq: torch.
     and v [rows, 8, 128], BF16 or E4M3. A row attends the keys up to its own position, the last `window` of them in a
     sliding-window layer; the sink logit joins the softmax and its share is dropped. -> BF16 [T, 24, 128], and with
     `peaks` also its tiles' largest |values| (FP32, one a tile: the block maxima `TrunkLinear` quantizes from).
+    `proj_t`: proj transposed and contiguous [extent, 16], if the caller keeps one (the CUDA kernel reads it by distance).
 
     A tile of up to 42 tokens (their three query heads of one KV head) streams its key blocks through two tensor-core
     products with an online softmax between, as vLLM's SM12x attention does (see THIRD_PARTY_NOTICES.md)."""
@@ -1062,7 +1066,8 @@ def attention(q: torch.Tensor, rel: torch.Tensor, proj: torch.Tensor, pq: torch.
         # 3.86 -> 2.16 ms a visit (0 keys before them), 4.17 -> 2.24 (24K before), 2,048 tokens 1.25 -> 0.65
         from hibana.kernels.inkling import _module
         none = q.new_empty(0)
-        res = _module().prefill_swa(q, rel, proj.t().contiguous(), pq, gate_at, sink_at, k, v, index, q_start, k_start, window, scale, peaks,
+        proj_t = proj.t().contiguous() if proj_t is None else proj_t
+        res = _module().prefill_swa(q, rel, proj_t, pq, gate_at, sink_at, k, v, index, q_start, k_start, window, scale, peaks,
                                     none, none, 0.0, 0.0)
         return (res[0], res[1]) if peaks else res[0]
     group = heads // k.shape[1]
@@ -1078,15 +1083,11 @@ def attention(q: torch.Tensor, rel: torch.Tensor, proj: torch.Tensor, pq: torch.
         warps = 8 if block_m >= 128 else 4
         if block_m < 128:
             block_n, stages = 32, 2
-        elif fp8:
+        elif fp8 and q_start - k_start >= 2048:
             # 8,192-token chunks of E4M3 keys, one Spark (the outputs bit-identical: each row's key blocks are the same):
-            # a sliding visit runs fastest in tiles of 21 tokens with three stages (4.6 -> 3.6 ms at any context), a full
-            # one with three stages once 2,048 keys precede the chunk (16K: 36.2 -> 27.6 ms, 56K: 112.5 -> 78.1; at 0
-            # keys two stages, 7.8 against 8.1); larger tiles of 85 tokens were slower (fewer key reads, more spills)
-            if window:
-                block_m, stages = 64, 3
-            elif q_start - k_start >= 2048:
-                stages = 3
+            # a full-attention visit runs fastest with three stages once 2,048 keys precede the chunk (16K: 36.2 -> 27.6
+            # ms, 56K: 112.5 -> 78.1; at 0 keys two stages, 7.8 against 8.1)
+            stages = 3
         grid = (triton.cdiv(tokens, block_m // group), k.shape[1])
         tiles = torch.empty(grid[0] * grid[1], dtype=torch.float32, device=q.device) if peaks else None
         table = rel.shape[2] == proj.shape[1]
@@ -1102,15 +1103,15 @@ def attention(q: torch.Tensor, rel: torch.Tensor, proj: torch.Tensor, pq: torch.
     return (out, tiles) if peaks else out
 
 
-def attention_raw(pq: torch.Tensor, q_scale: torch.Tensor, r_scale: torch.Tensor, clip_q: float, clip_r: float, proj: torch.Tensor, gate_at: int,
+def attention_raw(pq: torch.Tensor, q_scale: torch.Tensor, r_scale: torch.Tensor, clip_q: float, clip_r: float, proj_t: torch.Tensor, gate_at: int,
                   sink_at: int, k: torch.Tensor, v: torch.Tensor, index: torch.Tensor, q_start: int, k_start: int, window: int, scale: float,
                   peaks: bool = False):
     """`attention` of a sliding-window layer on an E4M3 pool straight from the query projection pq: the CUDA kernel
     scales and clips the queries and relative states itself (`queries` without tau), so they are never written:
-    8,192 tokens save `queries`' 0.6 ms a visit."""
+    8,192 tokens save `queries`' 0.6 ms a visit. proj_t: the bias projection by distance [extent, 16] BF16."""
     from hibana.kernels.inkling import _module
     none = pq.new_empty(0)
-    res = _module().prefill_swa(none, none, proj.t().contiguous(), pq, gate_at, sink_at, k, v, index, q_start, k_start, window, scale, peaks,
+    res = _module().prefill_swa(none, none, proj_t, pq, gate_at, sink_at, k, v, index, q_start, k_start, window, scale, peaks,
                                 q_scale, r_scale, clip_q, clip_r)
     return (res[0], res[1]) if peaks else res[0]
 

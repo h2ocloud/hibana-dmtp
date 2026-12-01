@@ -155,6 +155,7 @@ def static_conv(x: torch.Tensor, taps: torch.Tensor, layout: Layout, visit: int,
                               clip=clip, rms_eps=rms_eps, pool=None if pool is None else (pool, seq.pages[seq.start:seq.start + seq.count]))
                  for (prev, rows), seq in zip(streams, layout.seqs)]
         return None if pool is not None else parts[0] if len(parts) == 1 else torch.cat(parts)
+    assert pool is None, "the convolutions write a pool only through the fused kernels"
     win = torch.cat([joined(*stream).unfold(0, c.CONV_KERNEL, 1) for stream in streams])
     out = (((win.float() * taps).sum(-1) + x.float()) / math.sqrt(c.CONV_KERNEL + 1)).to(x.dtype)
     return _joined(_per_head(out, clip, rms_eps), add, out_dtype)
@@ -173,6 +174,7 @@ def dynamic_conv(x: torch.Tensor, static: torch.Tensor, dynamic: torch.Tensor, l
                               rms_eps=rms_eps, pool=None if pool is None else (pool, seq.pages[seq.start:seq.start + seq.count]))
                  for (prev, rows), seq in zip(streams, layout.seqs)]
         return None if pool is not None else parts[0] if len(parts) == 1 else torch.cat(parts)
+    assert pool is None, "the convolutions write a pool only through the fused kernels"
     win = torch.cat([joined(*stream).unfold(0, c.CONV_KERNEL, 1) for stream in streams]).flip(-1).float().view(t, c.NUM_KV_HEADS, c.HEAD_DIM, c.CONV_KERNEL)
     taps = static + dynamic.float().view(t, c.NUM_KV_HEADS, 1, c.CONV_KERNEL)
     return _per_head((((win * taps).sum(-1).view(t, -1) + x.float()) / math.sqrt(2 * c.CONV_KERNEL + 1)).to(x.dtype), clip, rms_eps)
@@ -245,7 +247,7 @@ class Attention:
         self.q_scale = get("q_l2_clip.scale").float().view(c.NUM_ATTENTION_HEADS, c.HEAD_DIM).contiguous()
         self.r_scale = get("rel_l2_clip.scale").float().view(c.NUM_ATTENTION_HEADS, c.D_REL).contiguous()
         self.rel_proj = get("rel_logits_proj.proj").contiguous()  # [d_rel, extent]
-        self.rel_proj_t = self.rel_proj.T.contiguous()  # by distance, for decode's attention kernel
+        self.rel_proj_t = self.rel_proj.T.contiguous()  # by distance, for decode's and the sliding prefill's attention kernels
         if local:
             self.k_taps = get("k_sconv.weight").float().view(c.KV_SIZE, c.CONV_KERNEL).contiguous()
             self.v_taps = get("v_sconv.weight").float().view(c.KV_SIZE, c.CONV_KERNEL).contiguous()
@@ -340,8 +342,8 @@ class Attention:
         gate_at, sink_at = self.q_size + self.r_size, 2 * self.q_size + self.r_size
         # an E4M3 pool every sequence has pages in: the key and value convolutions write it themselves, and a sliding
         # layer's CUDA attention reads pq and scales and clips the queries itself
-        to_pool = (fused and kv_pool is not None and kv_pool.cache(visit)[0].dtype == torch.float8_e4m3fn and kv_pool.rounding is None
-                   and not kv_pool.nvfp4 and all(seq.pages is not None for seq in layout.seqs))
+        to_pool = (fused and kv_pool is not None and kv_pool.page_size == 1 and kv_pool.cache(visit)[0].dtype == torch.float8_e4m3fn
+                   and kv_pool.rounding is None and not kv_pool.nvfp4 and all(seq.pages is not None for seq in layout.seqs))
         raw = to_pool and self.local
         if raw:
             q = rel = None
@@ -367,9 +369,9 @@ class Attention:
             v = static_conv(v, self.v_taps, layout, visit, "v", rms_eps=c.RMS_NORM_EPS, pool=vp)
         else:
             taps = c.NUM_KV_HEADS * c.CONV_KERNEL
-            k = dynamic_conv(k[:, :c.KV_SIZE].contiguous(), self.k_taps, k[:, c.KV_SIZE:c.KV_SIZE + taps], layout, visit, "k", clip=c.QK_CLIP,
+            k = dynamic_conv(k[:, :c.KV_SIZE], self.k_taps, k[:, c.KV_SIZE:c.KV_SIZE + taps], layout, visit, "k", clip=c.QK_CLIP,
                              pool=kp)
-            v = dynamic_conv(v[:, :c.KV_SIZE].contiguous(), self.v_taps, v[:, c.KV_SIZE:c.KV_SIZE + taps], layout, visit, "v",
+            v = dynamic_conv(v[:, :c.KV_SIZE], self.v_taps, v[:, c.KV_SIZE:c.KV_SIZE + taps], layout, visit, "v",
                              rms_eps=c.RMS_NORM_EPS, pool=vp)
         if not to_pool:
             k, v = k.view(t, c.NUM_KV_HEADS, dim), v.view(t, c.NUM_KV_HEADS, dim)
@@ -386,7 +388,7 @@ class Attention:
                 index = seq.pages[first:seq.start + seq.count]
                 keys, values = kv_pool.cache(visit)
             if raw:
-                out = prefill.attention_raw(pq[rows], self.q_scale, self.r_scale, c.QK_CLIP, c.REL_CLIP, self.rel_proj, gate_at, sink_at,
+                out = prefill.attention_raw(pq[rows], self.q_scale, self.r_scale, c.QK_CLIP, c.REL_CLIP, self.rel_proj_t, gate_at, sink_at,
                                             keys.view(-1, c.NUM_KV_HEADS, dim), values.view(-1, c.NUM_KV_HEADS, dim),
                                             index.to(torch.int32).contiguous(), seq.start, first, window, dim ** -0.5, peaks=peaks is not None)
                 if peaks is not None:
@@ -399,7 +401,7 @@ class Attention:
                     index = torch.arange(seq.count, dtype=torch.int32, device=xq.device)
                 out = prefill.attention(q[rows], rel[rows], self.rel_proj, pq[rows], gate_at, sink_at, keys.view(-1, c.NUM_KV_HEADS, dim),
                                         values.view(-1, c.NUM_KV_HEADS, dim), index.to(torch.int32).contiguous(), seq.start, first,
-                                        window, dim ** -0.5, peaks=peaks is not None)
+                                        window, dim ** -0.5, peaks=peaks is not None, proj_t=self.rel_proj_t)
                 if peaks is not None:
                     out, tiles = out
                     peaks.append(tiles)

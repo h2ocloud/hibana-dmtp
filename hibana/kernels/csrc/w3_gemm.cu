@@ -907,7 +907,7 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
       const int m = tid / 8 + 16 * u;
       if (m < rows) {
         const int q = __ldg(list + m), r = FC1 ? row_of(p, q) : q;
-        ar[u] = static_cast<uint32_t>(r) * K + (tid % 8) * 16;  // < 2^32: rows x 2560 or pairs x 640
+        ar[u] = static_cast<uint32_t>(r) * K + (tid % 8) * 16;  // < 2^32: rows x H or pairs x I (checked in `run`)
       }
     }
     if (tid < rows) {
@@ -1233,6 +1233,9 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
   TORCH_CHECK(planes13.numel() == E * kN1 * kH * 3 / 32 && planes2.numel() == E * kH * kI * 3 / 32, "expert planes");
   TORCH_CHECK(scales13.numel() == E * kN1 * kH / 32 && scales2.numel() == E * kH * kI / 32, "expert scales");
   TORCH_CHECK(row13.numel() == E * kN1 && row2.numel() == E * kH, "row scales");
+  // the passes address a staged row as a 32-bit byte offset (rows x H into xq, pairs x I into hq)
+  TORCH_CHECK(static_cast<int64_t>(M) * kH < (int64_t{1} << 32) && static_cast<int64_t>(P) * kI < (int64_t{1} << 32),
+              "too many rows or pairs for one call");
   auto i32 = x.options().dtype(at::kInt), u8 = x.options().dtype(at::kByte), f32 = x.options().dtype(at::kFloat);
   auto plan = torch::empty({kPlanWords + 1}, i32);
   const int slots = std::min<int64_t>(P, E);

@@ -962,7 +962,7 @@ template <int BM, int C, int U, int MINB>
 __global__ void __launch_bounds__(kGateWarps * 32, MINB) prefill_gate_kernel(
     const float* __restrict__ x, const float* __restrict__ message, const uint16_t* __restrict__ down, const uint16_t* __restrict__ forget,
     const uint16_t* __restrict__ gain, const float* __restrict__ weight, uint16_t* __restrict__ out, float* __restrict__ peaks, int rows,
-    int gates, bool shared_x, float eps, int items) {
+    int gates, bool shared_x, float eps) {
   using L = GateSmem<BM, C>;
   constexpr int CH = L::CH, S = L::S, NT = BM / 8;
   static_assert(BM % 8 == 0 && CH % 32 == 0, "unexpected gate tile");
@@ -1281,17 +1281,14 @@ void launch_gate(const torch::Tensor& x, const torch::Tensor& message, const tor
   attr[0].val.clusterDim.z = 1;
   cfg.attrs = attr;
   cfg.numAttrs = C > 1 ? 1 : 0;
-  static bool ready = false;
-  if (!ready) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(L::bytes)));
-    ready = true;
-  }
+  // every launch: the attribute is per device, and setting it costs about a microsecond
+  C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(L::bytes)));
   const int items = gates * ((rows + BM - 1) / BM);
   cfg.gridDim = dim3(static_cast<unsigned>(C * items));
   C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, x.data_ptr<float>(), message.data_ptr<float>(),
                                     reinterpret_cast<const uint16_t*>(down.data_ptr()), reinterpret_cast<const uint16_t*>(forget.data_ptr()),
                                     reinterpret_cast<const uint16_t*>(gain.data_ptr()), weight.data_ptr<float>(),
-                                    reinterpret_cast<uint16_t*>(out.data_ptr()), peaks, rows, gates, shared, eps, items));
+                                    reinterpret_cast<uint16_t*>(out.data_ptr()), peaks, rows, gates, shared, eps));
 }
 
 
@@ -1312,7 +1309,7 @@ constexpr int kWarps = 4, kRows = 16 * kWarps, kTT = kRows / kG;  // 21 tokens x
 constexpr int kBN = 32;
 constexpr int kKS = kD + 16;   // FP8 row stride (bytes)
 constexpr int kK16 = kD + 8;   // FP16 K row stride (halves): 272 bytes, ldmatrix rows 4 banks apart
-constexpr int kVS = kBN + 8;   // FP16 V^T row stride (halves): 144 bytes
+constexpr int kVS = kBN + 8;   // FP16 V^T row stride (halves): 80 bytes
 constexpr int kBW = (kBN + 5 + 7) / 8 * 8;  // bias strip width: a warp's rows span at most 6 tokens
 constexpr int kBS = kBW + 8;
 constexpr int kThreads = kWarps * 32;
@@ -2133,11 +2130,14 @@ torch::Tensor prefill_gate(torch::Tensor x, torch::Tensor message, torch::Tensor
         forget.dim() == 3 && forget.size(0) == gates && forget.size(1) == kGateH && forget.size(2) == kGateR && gain.sizes() == forget.sizes(),
         "forget and gain must be contiguous BF16 [G, H, 64]");
   check(weight.is_contiguous() && weight.scalar_type() == torch::kFloat32 && weight.numel() == static_cast<int64_t>(gates) * kGateH, "weight must be FP32 [G, H]");
+  const auto aligned = [](const torch::Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0; };
+  check(aligned(x) && aligned(message) && aligned(down) && aligned(forget) && aligned(gain) && aligned(weight),
+        "x, message, down, forget, gain and weight must be 16-byte aligned (vector loads)");
   const bool with_peaks = peaks.numel() > 0;
   check(!with_peaks || (peaks.is_contiguous() && peaks.scalar_type() == torch::kFloat32 && peaks.numel() == static_cast<int64_t>(gates) * rows),
         "peaks must be FP32 [G, T]");
   auto out = torch::empty({gates, rows, kGateH}, message.options().dtype(torch::kBFloat16));
-  if (rows == 0) return out;
+  if (rows == 0 || gates == 0) return out;
   float* pp = with_peaks ? peaks.data_ptr<float>() : nullptr;
   const bool shared = x.size(0) != gates;
   const float e = static_cast<float>(eps);
@@ -2145,7 +2145,6 @@ torch::Tensor prefill_gate(torch::Tensor x, torch::Tensor message, torch::Tensor
   // T 8,192: three gates on a shared x 6.07 -> 2.40 ms against the Triton kernel's four passes, one gate 2.07 -> 0.98,
   // three on their own x 6.08 -> 2.97; T 2,048 1.47 -> 0.65 and 0.56 -> 0.30 (spark4, gate/dev/gate_dev2.cu v10)
   launch_gate<16, 4, 2>(x, message, down, forget, gain, weight, out, pp, rows, gates, shared, e);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
 
@@ -2156,33 +2155,40 @@ torch::Tensor prefill_gate(torch::Tensor x, torch::Tensor message, torch::Tensor
 std::vector<torch::Tensor> prefill_swa(torch::Tensor q, torch::Tensor rel, torch::Tensor projT, torch::Tensor pq, int64_t gate_at, int64_t sink_at,
                                torch::Tensor k, torch::Tensor v, torch::Tensor index, int64_t q_start, int64_t k_start, int64_t window,
                                double scale, bool want_peaks, torch::Tensor qscale, torch::Tensor rscale, double clip_q, double clip_r) {
-  const bool raw = q.numel() == 0;  // the queries from pq, scaled and clipped here
+  const bool raw = qscale.numel() > 0;  // the queries from pq, scaled and clipped here
+  TORCH_CHECK(pq.dim() == 2 && pq.is_contiguous() && pq.scalar_type() == torch::kBFloat16 && pq.size(1) % 2 == 0 && gate_at % 2 == 0,
+              "pq [T, even width] contiguous BF16, gate_at even (paired loads)");
+  TORCH_CHECK(gate_at >= 0 && sink_at >= 0 && gate_at + swa::kH * swa::kD <= pq.size(1) && sink_at + swa::kH <= pq.size(1) &&
+                  (qscale.numel() == 0 || swa::kH * (swa::kD + swa::kR) <= pq.size(1)),
+              "pq holds the output gates, the sink logits and (raw) the queries and relative states");
+  const int tokens = pq.size(0);
   if (raw) {
     TORCH_CHECK(qscale.is_contiguous() && qscale.numel() == swa::kH * swa::kD && rscale.is_contiguous() && rscale.numel() == swa::kH * swa::kR &&
-                    qscale.scalar_type() == torch::kFloat32 && rscale.scalar_type() == torch::kFloat32 && pq.is_contiguous(),
-                "raw queries: q_scale [24, 128], r_scale [24, 16] FP32, pq contiguous");
-    q = torch::empty({pq.size(0), swa::kH, swa::kD}, pq.options());  // the output's shape (not read)
+                    qscale.scalar_type() == torch::kFloat32 && rscale.scalar_type() == torch::kFloat32,
+                "raw queries: q_scale [24, 128], r_scale [24, 16] FP32");
+  } else {
+    TORCH_CHECK(q.dim() == 3 && q.is_contiguous() && q.scalar_type() == torch::kBFloat16 && q.size(0) == tokens && q.size(1) == swa::kH &&
+                    q.size(2) == swa::kD, "q [T, 24, 128] BF16");
+    TORCH_CHECK(rel.dim() == 3 && rel.is_contiguous() && rel.scalar_type() == torch::kBFloat16 && rel.size(0) == tokens && rel.size(2) == swa::kR,
+                "rel [T, 24, 16] BF16");
   }
-  TORCH_CHECK(q.is_contiguous() && q.scalar_type() == torch::kBFloat16 && q.size(1) == swa::kH && q.size(2) == swa::kD, "q [T, 24, 128] BF16");
-  TORCH_CHECK(raw || (rel.is_contiguous() && rel.scalar_type() == torch::kBFloat16 && rel.size(2) == swa::kR), "rel [T, 24, 16] BF16");
   TORCH_CHECK(projT.is_contiguous() && projT.scalar_type() == torch::kBFloat16 && projT.size(1) == swa::kR, "projT [E, 16] BF16");
-  TORCH_CHECK(k.scalar_type() == torch::kFloat8_e4m3fn && k.size(1) == swa::kKVH && k.size(2) == swa::kD && k.is_contiguous() && v.is_contiguous(),
+  TORCH_CHECK(k.scalar_type() == torch::kFloat8_e4m3fn && v.scalar_type() == torch::kFloat8_e4m3fn && k.dim() == 3 && k.size(1) == swa::kKVH &&
+                  k.size(2) == swa::kD && v.sizes() == k.sizes() && k.is_contiguous() && v.is_contiguous(),
               "k, v [pool, 8, 128] E4M3");
   TORCH_CHECK(index.scalar_type() == torch::kInt32 && index.is_contiguous(), "index int32");
-  TORCH_CHECK(window <= projT.size(0), "window within the bias extent");
-  const int tokens = q.size(0);
-  auto out = torch::empty_like(q);
+  TORCH_CHECK(window > 0 && window <= projT.size(0), "window within the bias extent");
+  TORCH_CHECK(k_start <= q_start && index.size(0) >= q_start + tokens - k_start, "index covers the keys from k_start to the chunk's last token");
+  const auto aligned4 = [](const torch::Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr()) % 4 == 0; };
+  TORCH_CHECK(aligned4(pq) && aligned4(projT) && (raw || (aligned4(q) && aligned4(rel))), "pq, projT, q and rel 4-byte aligned (paired loads)");
+  auto out = torch::empty({tokens, swa::kH, swa::kD}, pq.options());
   const dim3 grid((tokens + swa::kTT - 1) / swa::kTT, swa::kKVH);
-  auto peaks = want_peaks ? torch::empty({static_cast<int64_t>(grid.x) * grid.y}, q.options().dtype(torch::kFloat32)) : torch::Tensor();
+  auto peaks = want_peaks ? torch::empty({static_cast<int64_t>(grid.x) * grid.y}, pq.options().dtype(torch::kFloat32)) : torch::Tensor();
   if (tokens) {
-    static bool ready = false;
-    if (!ready) {
-      C10_CUDA_CHECK(cudaFuncSetAttribute(swa::swa_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(swa::Smem))));
-      C10_CUDA_CHECK(cudaFuncSetAttribute(swa::swa_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(swa::Smem))));
-      ready = true;
-    }
-    (raw ? swa::swa_kernel<true> : swa::swa_kernel<false>)<<<grid, swa::kThreads, sizeof(swa::Smem), c10::cuda::getCurrentCUDAStream()>>>(
-        reinterpret_cast<const __nv_bfloat16*>(q.data_ptr()), reinterpret_cast<const __nv_bfloat16*>(rel.data_ptr()),
+    const auto kernel = raw ? swa::swa_kernel<true> : swa::swa_kernel<false>;
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(swa::Smem))));  // per device
+    kernel<<<grid, swa::kThreads, sizeof(swa::Smem), c10::cuda::getCurrentCUDAStream()>>>(
+        raw ? nullptr : reinterpret_cast<const __nv_bfloat16*>(q.data_ptr()), raw ? nullptr : reinterpret_cast<const __nv_bfloat16*>(rel.data_ptr()),
         reinterpret_cast<const __nv_bfloat16*>(projT.data_ptr()), reinterpret_cast<const __nv_bfloat16*>(pq.data_ptr()),
         static_cast<int>(pq.size(1)), static_cast<int>(gate_at), static_cast<int>(sink_at), reinterpret_cast<const uint8_t*>(k.data_ptr()),
         reinterpret_cast<const uint8_t*>(v.data_ptr()), index.data_ptr<int>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
