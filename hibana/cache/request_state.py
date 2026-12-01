@@ -16,11 +16,17 @@ A request's life in the prefix cache (docs/cache_design.md, "Protection and evic
   the old one), so `req.private` is empty between scheduler steps;
 - `release` inserts the whole sequence with the request's own slot as the reply end, then unlocks; `retract` unlocks
   without inserting, so a retry resumes at the last checkpoint.
+
+With a sliding pool (`KvPool.sliding`, `sliding_pool.py`) a request holds the window pages of its own pages among its
+last `window` tokens (`window_held`): a prefill chunk's pages get theirs just before its forward (`prepare_window`) and
+give them back if it fails (`discard_private`), a reservation's when it is reserved; each commit lets go of what fell out
+of the window and of a reservation's rejected pages, and each checkpoint of what became the tree's (the lock's snapshot
+holds the window behind it, `radix.py`). Window pages are released before their full pages are freed.
 """
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
 
@@ -54,6 +60,7 @@ class RequestState:
     private: dict[int, Snapshot] = field(default_factory=dict)  # this forward's snapshots by position (empty between steps)
     reservation: Reservation | None = None
     page_ids: list[int] = field(default_factory=list)  # host ids of the pages after prefix_len (-1: the cache owns it)
+    window_held: deque = field(default_factory=deque)  # (position, page): own pages whose window pages it holds, oldest first
     cacheable: bool = True
     cache_enabled: bool = False
     released: bool = False
@@ -62,6 +69,7 @@ class RequestState:
 class StateManager:
     def __init__(self, kv_pool: KvPool, state_pool: StatePool, cache: RadixCache | None = None):
         self.kv = kv_pool
+        self.sliding = getattr(kv_pool, "sliding", None)  # the sliding-window layers' pool (duck-typed pools: none)
         self.recurrent = state_pool
         self.cache = cache
         self.requests: dict[int, Request] = {}  # admitted requests still owning resources, by id(): for `check`
@@ -98,6 +106,44 @@ class StateManager:
             self.cache.evict(need_pages=count)
         if self.kv.free_count < count:
             raise MemoryError(f"KV pool exhausted: need {count}, free {self.kv.free_count}")
+        self._ensure_window(count)
+
+    def _ensure_window(self, count: int) -> None:
+        if self.sliding is None:
+            return
+        if self.sliding.free_count < count and self.cache is not None:
+            self.cache.evict(need_window=count)
+        if self.sliding.free_count < count:
+            raise MemoryError(f"sliding pool exhausted: need {count} window pages, {self.sliding.free_count} free")
+
+    def prepare_window(self, req: Request, start: int, end: int) -> None:
+        """Window pages for the request's pages of positions [start, end), before a prefill forward writes them."""
+        if self.sliding is None:
+            return
+        assert not req.window_held or req.window_held[-1][0] < start, "a prefill chunk over window pages already held"
+        lo = req.prefix_len
+        ids = req.page_ids[start - lo:end - lo]
+        assert len(ids) == end - start and -1 not in ids, "a prefill chunk past the request's own pages"
+        self._ensure_window(len(ids))
+        self.sliding.alloc(ids)
+        req.window_held.extend(zip(range(start, end), ids))
+
+    def _window_drop(self, req: Request, below: int, moved: frozenset = frozenset()) -> None:
+        """Let go of the window pages the request holds for positions before `below`; those `moved` to the tree's pages
+        (`RadixCache.insert`) went already."""
+        held, gone = req.window_held, []
+        while held and held[0][0] < below:
+            page = held.popleft()[1]
+            if page not in moved:
+                gone.append(page)
+        if gone:
+            self.sliding.unref(gone)
+
+    def _window_trim(self, req: Request) -> None:
+        """Let go of what fell out of the window: keep the last `window` committed tokens (`committed_len - window` on)
+        so both the next row and a snapshot at `committed_len` (reply end at `release`) have their full window."""
+        if req.window_held:
+            self._window_drop(req, req.committed_len - self.sliding.window)
 
     def admit(self, req: Request, ids: list[int]) -> None:
         """Match the cached prefix and lock it for the request before anything is evicted for it: the lock keeps the
@@ -177,10 +223,16 @@ class StateManager:
         return planned
 
     def discard_private(self, req: Request) -> None:
-        """A forward failed: the private snapshots it would have written are never written, on every row of it."""
+        """A forward failed: the private snapshots it would have written are never written, on every row of it, and
+        the window pages its chunk took (`prepare_window`) go back."""
         for snap in req.private.values():
             self.recurrent.free(snap.slot)
         req.private = {}
+        held, gone = req.window_held, []
+        while held and held[-1][0] >= req.committed_len:
+            gone.append(held.pop()[1])
+        if gone:
+            self.sliding.unref(gone)
 
     def commit_prefill(self, req: Request, end: int) -> None:
         if not req.committed_len <= end <= len(req.pages):
@@ -197,7 +249,12 @@ class StateManager:
         on and frees its own. With an SSD tier, the prefix's whole blocks and the non-spare snapshots' tails are queued
         for a write-through. Then the lock moves, with nothing allocated or evicted in between: lock the new node, unlock
         the old one. Last, the request's previous spare chunk end goes (one spare chunk end per request in the tree).
-        Nothing is inserted while the cache flushes, or for a request that may not be cached."""
+        Nothing is inserted while the cache flushes, or for a request that may not be cached. Last, window pages it no
+        longer reads go (`_window_trim`)."""
+        self._checkpoint(req, up_to)
+        self._window_trim(req)
+
+    def _checkpoint(self, req: Request, up_to: int) -> None:
         req.match = None  # the drafter read it at the first chunk
         private, req.private = req.private, {}
         limit = min(up_to, req.committed_len)
@@ -217,10 +274,13 @@ class StateManager:
             if bp and snap.position <= bp < snap.position + GRID:
                 cache.branching.add(snap)
         owned = [-1] * req.prefix_len + req.page_ids
-        new_start = min(cache.insert(seq, req.pages[:p], written, page_ids=owned[:p]), p)
+        moved = []
+        new_start = min(cache.insert(seq, req.pages[:p], written, page_ids=owned[:p], moved=moved), p)
         node = cache.node_at(seq)
         assert node is not None and node.snapshot is not None, "a checkpoint ends at a snapshot"
         lo = req.prefix_len
+        if req.window_held:  # the tree's from now on: the lock's snapshot holds the window behind p
+            self._window_drop(req, p, frozenset(moved))
         dup = [q for q in req.page_ids[:new_start - lo] if q >= 0]
         if dup:  # the tree had part of [lo, new_start) already: read its pages (locked below) and free the duplicates
             req.pages = torch.cat([cache.path_pages(node)[:new_start], req.pages[new_start:]])
@@ -244,6 +304,8 @@ class StateManager:
             raise ValueError("invalid or overlapping reservation")
         self.ensure_pages(len(requests) * width)
         pages, ids = self.kv.alloc_with_ids(len(requests) * width)
+        if self.sliding is not None:
+            self.sliding.alloc(ids)  # the reservation's until published
         for i, req in enumerate(requests):
             lo, hi = i * width, (i + 1) * width
             req.reservation = Reservation(pages[lo:hi], ids[lo:hi])
@@ -362,11 +424,16 @@ class StateManager:
                 else torch.cat([r.pages, r.reservation.pages[:count]]) for r, count in zip(requests, counts)]
 
     def _publish(self, req, count, pages) -> None:
-        self.kv.free_ids(req.reservation.ids[count:])
-        req.page_ids += req.reservation.ids[:count]
+        rejected, kept = req.reservation.ids[count:], req.reservation.ids[:count]
+        if self.sliding is not None:
+            self.sliding.unref(rejected)
+            req.window_held.extend(zip(range(req.committed_len, req.committed_len + count), kept))
+        self.kv.free_ids(rejected)
+        req.page_ids += kept
         req.pages = pages
         req.committed_len += count
         req.reservation = None
+        self._window_trim(req)
 
     def rollback(self, req: Request) -> None:
         """Discard pages, not in-place kernel writes; retract before retrying.
@@ -377,6 +444,8 @@ class StateManager:
         """
         if req.reservation is not None:
             req.cacheable = False
+            if self.sliding is not None:
+                self.sliding.unref(req.reservation.ids)
             self.kv.free_ids(req.reservation.ids)
             req.reservation = None
 
@@ -416,6 +485,9 @@ class StateManager:
         if self.cache is not None:
             self.cache.unlock(req.lock)  # and prunes what it left dead
         req.lock = req.match = None
+        if req.window_held:
+            self.sliding.unref([p for _, p in req.window_held])
+            req.window_held.clear()
         if req.pages is not None:
             self.kv.free_ids([p for p in req.page_ids if p >= 0])  # host ids: no device read-back
         if req.slot >= 0:
@@ -465,6 +537,8 @@ class StateManager:
             pages.update(n.page_ids if n.page_ids is not None else n.pages.tolist())
         if ssd is not None:
             pages.update(ssd.owned_pages())
+        if self.sliding is not None:
+            self._check_window(cache)
         both = pages + Counter(self.kv._free)
         assert all(c == 1 for c in both.values()), ("a KV page with two owners", sorted(p for p, c in both.items() if c > 1)[:8])
         assert set(both) == set(range(1, self.kv.num_pages)), \
@@ -472,6 +546,25 @@ class StateManager:
         cache.check([*self.requests.values(), *(ssd.live_jobs() if ssd is not None else [])],
                     owned_slots + (ssd.owned_slots() if ssd is not None else []),
                     ssd.pending_prune() if ssd is not None else ())
+
+
+    def _check_window(self, cache) -> None:
+        """The sliding pool's holders: each request holds exactly its own pages among its last `window` tokens (past its
+        lock), a reservation its pages, the tree its snapshots' windows, an SSD restore what it fills
+        (`SlidingPool.check`)."""
+        holders = cache.window_holders()
+        for req in self.requests.values():
+            if req.pages is not None:
+                depth = req.lock.node.depth if req.lock is not None else req.prefix_len
+                lo = max(depth, req.committed_len - self.sliding.window)
+                want = [(q, req.page_ids[q - req.prefix_len]) for q in range(lo, req.committed_len)]
+                assert list(req.window_held) == want, ("a request holds other window pages than its last ones", req.committed_len)
+                holders += [p for _, p in want]
+            if req.reservation is not None:
+                holders += req.reservation.ids
+        if cache.ssd is not None:
+            holders += cache.ssd.window_holders()
+        self.sliding.check(holders)
 
 
 def _below(node, ancestor) -> bool:

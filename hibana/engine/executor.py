@@ -74,6 +74,21 @@ class Executor:
         self.ssm_format = SsmFormat.from_config(current())  # recurrent state storage (HIBANA_SSM_STATE)
         state_bytes = self.ssm_format.state_bytes_per_slot(self.target)
         cfg = current()
+        # A target's sliding-window layers keep their K/V in a sliding pool (cache/sliding_pool.py): the KV pool's pages hold
+        # the full layers' K/V only, and
+        # every state slot is planned with the window behind it (a snapshot resumes only with it, and a running
+        # request reads one), plus the window pages a step's reservations and prefill rows take.
+        from hibana.engine.graphs import capture_sizes
+        from hibana.proposers.factory import MAX_DEPTHS
+        width = max(MAX_DEPTHS.values()) + 1  # the widest verify block any proposer may use
+        window_bytes, plan_page_bytes, slot_bytes, window_step = 0, None, state_bytes, 0
+        if self.target.window_layer_ids:
+            if cfg.kv_format == "nvfp4":
+                raise ValueError(f"{self.target.name}'s sliding pool serves FP8 or simulated KV formats (HIBANA_KV_FORMAT)")
+            plan_page_bytes = self.target.split_kv_bytes()[0]
+            window_bytes = self.target.split_kv_bytes(1 if cfg.kv_format == "fp8" else 2)[1]  # the screens' BF16 pages
+            slot_bytes = state_bytes + self.target.sliding_window * window_bytes
+            window_step = max_batch * width + max(self.profile.prefill_budget, self.profile.chunk_size, self.profile.solo_chunk_size)
 
         def after_pools(cache_slots):
             """Bytes allocated after the pools (the drafter's, sized by the slots it may retain features for, and the SSD
@@ -84,11 +99,12 @@ class Executor:
                 future, extra_page = budget(spec_config, max_batch, cache_slots=cache_slots, target=self.target)
             if cfg.ssd:  # the SSD tier pins its staging buffers in the DRAM the pools come from: plan around them
                 from hibana.cache.ssd import SsdTier
-                future += SsdTier.memory_bound(self.target, cfg.ssd_block_tokens, extra_page, **cfg.ssd_buffers)
+                future += SsdTier.memory_bound(self.target, cfg.ssd_block_tokens, extra_page, **cfg.ssd_buffers,
+                                               window_bytes=self.target.sliding_window * window_bytes)
             # and what this executor allocates after the pools: workspaces, CUDA graphs, first-use allocations, activations
             # and the image encoder's side-stream blocks, which the forwards' stream does not reuse
             encode = self.vision.workspace_bytes if self.vision is not None else 0
-            return future + sum(after_plan_bytes(max_batch, self.target).values()) + encode, extra_page
+            return future + sum(after_plan_bytes(max_batch, self.target).values()) + encode + window_step * window_bytes, extra_page
 
         # the state slots an SSD restore can lock beyond the running requests' (the startup slot floor counts them)
         restore_slots = 0
@@ -101,21 +117,21 @@ class Executor:
         planned_pages = num_pages is None
         if num_pages is None or num_slots is None:
             plan = self.ledger.plan(max_running=max_batch, context_len=max_context, future_bytes=future, extra_page_bytes=extra_page,
-                                    state_bytes_per_slot=state_bytes, restore_slots=restore_slots)
+                                    state_bytes_per_slot=slot_bytes, restore_slots=restore_slots, kv_bytes_per_token=plan_page_bytes)
             if num_slots is None and plan.state_slots > guess:
                 # more slots than the drafter was budgeted for (DFlash2 keeps a feature window per slot): budget the
                 # plan's slots and plan again; the larger budget can only give fewer slots, which it still covers
                 future, extra_page = after_pools(plan.state_slots)
                 plan = self.ledger.plan(max_running=max_batch, context_len=max_context, future_bytes=future,
-                                        extra_page_bytes=extra_page, state_bytes_per_slot=state_bytes,
-                                        restore_slots=restore_slots)
+                                        extra_page_bytes=extra_page, state_bytes_per_slot=slot_bytes,
+                                        restore_slots=restore_slots, kv_bytes_per_token=plan_page_bytes)
             num_pages = num_pages or plan.kv_tokens
             num_slots = num_slots or plan.state_slots
         num_pages, num_slots = all_reduce_min(num_pages, num_slots)  # tensor-parallel ranks admit and evict alike
         if type(num_pages) is not int or num_pages < 2 or type(num_slots) is not int or num_slots < 2:
             raise ValueError("pools need at least one usable entry plus the reserved dummy entry")
         kv_dtype, rounding, nvfp4 = KV_DTYPE, None, False
-        kv_token_bytes = self.target.kv_bytes_per_token
+        kv_token_bytes = plan_page_bytes or self.target.kv_bytes_per_token
         if cfg.kv_format == "nvfp4":
             # 4.5 bits a value (codes and scales) where FP8 takes 8: the memory planned for FP8 pages holds more of
             # them (the 27B 16/9; Flash-Next ~1.4, its BF16 index keys unchanged)
@@ -133,10 +149,12 @@ class Executor:
             kv_dtype, rounding, num_pages = torch.bfloat16, SIMULATED[cfg.kv_format], num_pages // 2
             kv_token_bytes *= kv_dtype.itemsize
         from hibana.cache.ledger import check_load_headroom
+        # a window per state slot and a step's reservations and prefill rows (the plan counted both)
+        window_pages = num_slots * self.target.sliding_window + window_step + 1 if self.target.window_layer_ids else 0
         # the pools and everything allocated after them must leave the floor: an explicit HIBANA_KV_POOL_TOKENS is held
         # to the same rule as a planned pool
         try:
-            check_load_headroom(num_pages * (kv_token_bytes + extra_page) + num_slots * state_bytes + future)
+            check_load_headroom(num_pages * (kv_token_bytes + extra_page) + num_slots * slot_bytes + future)
         except MemoryError as exc:
             if plan is not None and not planned_pages and num_pages != plan.kv_tokens:
                 raise MemoryError(f"{exc}: HIBANA_KV_POOL_TOKENS={num_pages} leaves less than the plan's headroom; "
@@ -144,11 +162,8 @@ class Executor:
             raise
         # One write-only page per padded graph row: the widest bucket's padding times the widest verify block any
         # proposer may use (speculation can be enabled after construction).
-        from hibana.engine.graphs import capture_sizes
-        from hibana.proposers.factory import MAX_DEPTHS
-        width = max(MAX_DEPTHS.values()) + 1
         self.kv_pool = KvPool(num_pages, self.device, target=self.target, padding_rows=(max(capture_sizes(max_batch)) - 1) * width,
-                              dtype=kv_dtype, rounding=rounding, nvfp4=nvfp4)
+                              dtype=kv_dtype, rounding=rounding, nvfp4=nvfp4, window_pages=window_pages)
         model.register_pages(self.kv_pool)  # per-page rows beyond K/V, e.g. Flash-Next's sparse-attention index keys (KvPool.page_aux)
         self.ledger.record_cuda_allocated("kv_pool")
         self.state_pool = StatePool(num_slots, self.device, target=self.target, ssm_format=self.ssm_format)
@@ -178,6 +193,9 @@ class Executor:
             after = after_plan_bytes(max_batch, self.target)
             log("  counted after the pools: " + ", ".join(f"{k.replace('_', ' ')} {v / 2**30:.2f}" for k, v in after.items())
                 + f" GiB; floor {self.ledger.floor_bytes / 2**30:.0f} GiB")
+            if (sliding := self.kv_pool.sliding) is not None:
+                log(f"  sliding pool: {sliding.num_pages} window pages of {len(sliding.layers)} sliding-window layers "
+                    f"({sliding.bytes / 2**30:.2f} GiB); the KV pool {len(self.kv_pool.layer_ids)} layers")
             log(f"  pools: {num_pages} KV pages ({self.kv_pool.bytes / 2**30:.2f} GiB), {num_slots} state slots ({num_slots * self.state_pool.bytes_per_slot / 2**30:.2f} GiB, {self.ssm_format.describe()} recurrent state)")
         if spec_config is not None:
             self.enable_spec(spec_config.depth, log=log, proposer=spec_config.name, state_strategy=spec_config.state_strategy,
@@ -364,6 +382,8 @@ class Executor:
             identity["weights"] = weights
         if getattr(self.kv_pool, "nvfp4", False):  # FP8 records keep their identity
             identity["kv_format"] = "nvfp4"
+        if (sliding := getattr(self.kv_pool, "sliding", None)) is not None:  # a block holds the full layers' rows, a tail the window's too
+            identity["window_pool"] = sliding.window
         arithmetic = getattr(self.model, "arithmetic_identity", None)
         if arithmetic is not None:
             identity["arithmetic"] = arithmetic
@@ -621,6 +641,7 @@ class Executor:
         new_ids = self._model_ids(req, req.prefill_ids[start:end])
         t = len(new_ids)
         assert t > 0, (start, end)
+        self.state.prepare_window(req, start, end)
         ids = upload(new_ids, torch.int64, self.device)
         positions = torch.arange(start, end, dtype=torch.int64, device=self.device)
         ctx = ForwardContext(
@@ -660,6 +681,8 @@ class Executor:
         ids_list, pos_list, page_list, cu, kv_indptr, kv_indices = [], [], [], [0], [0], []
         seq_slots, prefix_lens, seq_lens = [], [], []
         boundaries, spans = [], []
+        for req, n_new in chunks:
+            self.state.prepare_window(req, req.prefill_pos, req.prefill_pos + n_new)
         for si, (req, n_new) in enumerate(chunks):
             start = req.prefill_pos
             end = start + n_new

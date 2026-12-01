@@ -14,6 +14,14 @@ counters' only writers, and the evictable totals move with them: `evictable_size
 with lock_ref 0 / above 0) and `state_evictable_size` / `state_protected_size` (L1 snapshots with state_lock_ref 0 /
 above 0), which admission budgets without evicting anything (`fits`).
 
+Sliding pool (`KvPool.sliding`, `sliding_pool.py`). A snapshot resumes only with the K/V its sliding-window layers
+read past it: the `window` tokens before it. A snapshot in the tree therefore holds a reference on those tokens'
+window pages from `_set_snapshot` to `_take_snapshot`, and the rest of the tree's tokens keep no window pages: a tree
+page's window page lives exactly as long as a snapshot it serves (or the request that wrote it still reads it). Where
+the tree has a span's pages without window pages and an inserting request has its own copy of the span, the request's
+window page moves to the tree's page (`_hold_window`). Short of window pages, unlocked snapshots go as for slot
+pressure.
+
 Eviction. Short of state slots, an unlocked snapshot goes, the lowest `get_priority` first (spare ones, then the least
 recently used): an unlocked leaf goes whole, any other node keeps its KV and loses only its snapshot. Short of KV
 pages, unlocked leaves go (`evictable_leaves`), the least recently used first. Recency is a logical tick
@@ -78,6 +86,17 @@ class Node:
     @property
     def snapshot_slot(self) -> int | None:
         return self.snapshot.slot if self.snapshot is not None else None
+
+
+def window_tail(node: Node, count: int) -> list[int]:
+    """The full pages of the `count` tokens before node's end, on its path (fewer near the root), oldest first."""
+    parts, need = [], count
+    while need > 0 and node.parent is not None:
+        ids = node.page_ids if node.page_ids is not None else node.pages.tolist()
+        parts.append(ids[-need:])
+        need -= len(ids)
+        node = node.parent
+    return [p for part in reversed(parts) for p in part]
 
 
 def owner_kind(owner) -> str:
@@ -146,6 +165,7 @@ class RadixCache:
         self.cached_tokens = 0
         self.flushing = False
         self.ssd = None  # optional SsdTier (`ssd.py`): with one, eviction can demote leaves instead of deleting them
+        self.sliding = getattr(kv_pool, "sliding", None)  # the sliding-window layers' pool (duck-typed pools: none)
         self.ssd_nodes = self.ssd_evictions = self.demotions = self.promotions = 0
 
     # ---- lookup ----
@@ -383,8 +403,23 @@ class RadixCache:
         self._update_leaf(node)
 
     # ---- snapshots ----
-    def _set_snapshot(self, node: Node, snap: Snapshot) -> None:
+    def _hold_window(self, node: Node, donor: list[int] | None, moved: list | None) -> None:
+        """A snapshot enters the tree at node: hold its window. A tree page with no window page adopts the inserting
+        request's (`donor`: its own page ids by position, -1 where it read the tree's): the same token's K/V, which the
+        request computed again; each adopted donor page id is added to `moved`, so the request does not release it."""
+        pages = window_tail(node, self.sliding.window)
+        first = node.depth - len(pages)
+        adopted = self.sliding.retain(pages, None if donor is None else donor[first:first + len(pages)])
+        if adopted:
+            assert moved is not None, "a window page moved for an inserter that does not take note"
+            moved.extend(adopted)
+
+    def _set_snapshot(self, node: Node, snap: Snapshot, donor: list[int] | None = None, moved: list | None = None) -> None:
+        """`donor`, `moved`: the inserting request's page ids by position and the window pages moved from them
+        (`_hold_window`)."""
         assert node.snapshot is None and node.in_l1
+        if self.sliding is not None:
+            self._hold_window(node, donor, moved)
         node.snapshot = snap
         self._spare_snapshots += snap.spare
         if node.state_lock_ref:
@@ -396,6 +431,8 @@ class RadixCache:
         """Detach node's snapshot (the caller frees or keeps its slot)."""
         snap, node.snapshot = node.snapshot, None
         if snap is not None:
+            if self.sliding is not None:
+                self.sliding.unref(window_tail(node, self.sliding.window))
             self._spare_snapshots -= snap.spare
             if node.state_lock_ref:
                 self._protected_snapshots -= 1
@@ -418,7 +455,8 @@ class RadixCache:
         snap.auxiliary = {}
 
     # ---- insertion ----
-    def insert(self, ids: list[int], pages: torch.Tensor, snapshots: Iterable[Snapshot] = (), page_ids: list[int] | None = None) -> int:
+    def insert(self, ids: list[int], pages: torch.Tensor, snapshots: Iterable[Snapshot] = (), page_ids: list[int] | None = None,
+               moved: list | None = None) -> int:
         """Insert a full sequence. `pages` are its KV pages (the cache owns the ones it keeps); each of `snapshots`
         (owned by the cache from now on, with its slot and drafter metadata) forces a node boundary at its position.
         A snapshot at a node that has one already is a duplicate: the tree keeps its own, spare only if both are and
@@ -426,7 +464,9 @@ class RadixCache:
 
         Returns `new_start`: tokens before it were already cached, so their
         pages in `pages[:new_start]` are duplicates the caller must free (unless
-        they were the cache's own prefix pages to begin with)."""
+        they were the cache's own prefix pages to begin with). With a sliding pool, a snapshot's window pages the tree
+        lacks adopt the caller's own pages (`page_ids`), and `moved` collects those adopted donor page ids: the caller
+        holds them no more."""
         assert len(ids) == pages.shape[0]
         assert not self.flushing, "cannot insert while an active prefix is being flushed"
         snaps = {s.position: s for s in snapshots}
@@ -449,7 +489,7 @@ class RadixCache:
                 node.children[ids[pos]] = new
                 self._entered_l1(new)
                 if next_b in snaps:
-                    self._set_snapshot(new, snaps[next_b])
+                    self._set_snapshot(new, snaps[next_b], page_ids, moved)
                 node, pos = new, next_b
                 continue
             k = child.key
@@ -478,7 +518,7 @@ class RadixCache:
             if pos in snaps:
                 snap = snaps[pos]
                 if node.snapshot is None:
-                    self._set_snapshot(node, snap)
+                    self._set_snapshot(node, snap, page_ids, moved)
                 else:  # a duplicate: the tree keeps its own, which another request may be reading
                     old = node.snapshot
                     if not snap.spare:
@@ -542,10 +582,11 @@ class RadixCache:
         return head
 
     # ---- eviction ----
-    def evict(self, need_pages: int = 0, need_slots: int = 0, *, spare_only: bool = False) -> None:
+    def evict(self, need_pages: int = 0, need_slots: int = 0, *, spare_only: bool = False, need_window: int = 0) -> None:
         """Free cache entries until the pools can satisfy the request or nothing evictable remains. Short of KV pages:
         unlocked leaves, least recently used first. Short of state slots: unlocked snapshots by `get_priority`; with
-        `spare_only` (a spare private snapshot's slot), only spare ones. Nothing a lock protects is ever freed, and the
+        `spare_only` (a spare private snapshot's slot), only spare ones. Short of window pages (`need_window`): unlocked
+        snapshots in the same order, each letting go of its window. Nothing a lock protects is ever freed, and the
         dead KV left behind goes too (`_prune`)."""
         while True:
             if self.kv_pool.free_count < need_pages and (leaf := self._lru_candidate()) is not None:
@@ -553,6 +594,9 @@ class RadixCache:
             elif (self.state_pool.free_count < need_slots and (node := self._lru_candidate(snapshot_only=True)) is not None
                   and (node.snapshot.spare or not spare_only)):
                 self._evict_snapshot(node, "slots")
+            elif (need_window and self.sliding.free_count < need_window
+                  and (node := self._lru_candidate(snapshot_only=True)) is not None):
+                self._evict_snapshot(node, "window")
             else:
                 return
 
@@ -644,13 +688,13 @@ class RadixCache:
         assert node.lock_ref == 0, "eviction never frees locked KV"
         if self.ssd is not None:
             self.ssd.fence()
+        snap = self._take_snapshot(node)  # first: it lets go of its window while the pages are still the node's
+        if snap is not None:
+            self._free_slot(snap)
         if node.page_ids is not None:
             self.kv_pool.free_ids(node.page_ids)
         else:
             self.kv_pool.free(node.pages)
-        snap = self._take_snapshot(node)
-        if snap is not None:
-            self._free_slot(snap)
         self.cached_tokens -= len(node.key)
         self._evictable_tokens -= len(node.key)
         node.pages = node.page_ids = None
@@ -797,6 +841,10 @@ class RadixCache:
         assert all(c == 1 for c in both.values()), ("a state slot with two owners", [s for s, c in both.items() if c > 1])
         assert set(both) == set(range(1, self.state_pool.num_slots)), \
             ("a state slot with no owner", sorted(set(range(1, self.state_pool.num_slots)) - set(both)))
+
+    def window_holders(self) -> list[int]:
+        """One full page per window reference the tree holds: each snapshot's window (`check`)."""
+        return [p for n in self._walk(l1_only=True) if n.snapshot is not None for p in window_tail(n, self.sliding.window)]
 
     def stats(self) -> dict:
         by_owner = Counter(owner_kind(lock.owner) for lock in self._locks)

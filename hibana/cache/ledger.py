@@ -128,6 +128,7 @@ class Ledger:
         state_bytes_per_slot: int | None = None,
         cached_prompt_tokens: int = SHARED_CONTEXT,
         restore_slots: int = 0,
+        kv_bytes_per_token: int | None = None,
     ) -> Plan:
         """Size the pools from what is available now: everything but the floor and `future_bytes`, what Hibana
         allocates after the pools (the drafter, the SSD tier's staging, and `after_plan_bytes`: workspaces, CUDA
@@ -148,10 +149,11 @@ class Ledger:
         a conversation. With the 3-bit experts' INT8 state that is about 17% state slots and 83% KV pages; with FP32
         state about 34% state slots. `state_slot_target` stays a minimum (the 4-request profiles keep 96
         slots), and slots never take more than 60% of the spare memory. The KV pool has no token cap unless
-        `kv_token_target` sets one. `state_bytes_per_slot` defaults to the target's FP32 state.
+        `kv_token_target` sets one. `state_bytes_per_slot` defaults to the target's FP32 state, `kv_bytes_per_token` to
+        the target's K/V of every attention layer (a window pool keeps its layers' apart: their bytes are the slots').
         """
         context_len = self.target.context_length if context_len is None else context_len
-        kv_bytes_per_token = self.target.kv_bytes_per_token
+        kv_bytes_per_token = kv_bytes_per_token or self.target.kv_bytes_per_token
         state_bytes_per_slot = state_bytes_per_slot or self.target.state_bytes_per_slot
         available = mem_available_bytes()
         budget = int((available - self.floor_bytes - future_bytes - PLAN_SLACK_BYTES) / POOL_COST)  # in pool bytes

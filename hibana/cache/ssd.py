@@ -59,6 +59,12 @@ The tiered radix tree (`radix.py`) is the only record of what is on disk;
   GPU-resident nodes. A node left with nothing to resume from (a lost or failed
   tail, deleted copies) is pruned as dead KV (`RadixCache._prune`).
 
+With a sliding pool (`KvPool.sliding`) a block holds only the full layers' rows, and a tail also holds the sliding
+layers' K/V of the `window` tokens before its end: what a resume reads past it (`radix.py` keeps the same window with
+each snapshot). A restore secures the window pages it needs before it evicts anything for its KV pages and slot, gives
+window pages to the window's positions that have none, fills those from the tail and never writes a window page that
+already exists (a snapshot or a running request may be reading it).
+
 Only the engine thread calls this module or touches the tree; the store's
 writers report back through completions that `step()` drains.
 
@@ -86,7 +92,7 @@ import threading
 
 import torch
 
-from hibana.cache.radix import Node, RadixCache, SsdHit, SsdRef
+from hibana.cache.radix import Node, RadixCache, SsdHit, SsdRef, window_tail
 from hibana.cache.snapshot import Snapshot
 from hibana.cache.ssd_store import SEG_ALIGN, Header, SsdStore, _pad, _seg_pad, block_hash, tail_hash
 from hibana.distributed import all_reduce_min, common_values
@@ -125,6 +131,8 @@ class _Restore:
     freed: dict = field(default_factory=dict)  # chunk -> CUDA event: its scatter has read its half
     t_put: float = 0.0  # the engine thread's time issuing the scatter
     lock: object = None  # the restore's `radix.TreeLock` on `node`, the job its owner
+    window: list = field(default_factory=list)  # full pages it gave window pages to (it holds them until `_finish`)
+    window_rows: list = field(default_factory=list)  # each one's row in the tail's window segments
     lock_kind = "restore"  # `radix.owner_kind`
 
 
@@ -217,6 +225,16 @@ class _RowCopy:
             table.extend([base + off + seg_off + a * row for seg_off, row in zip(at, self.row_bytes)])
             cursor, n, most = cursor + b - a, n + 1, max(most, b - a)
         self._launch(table, n, most, dst, to_pool=True)
+
+    def put(self, sources: list[int], runs: list[tuple[int, int, int]], dst: torch.Tensor) -> None:
+        """Rows of contiguous device sources (one address per pool, in `names` order) into pages dst: for each run
+        (first source row, rows, first index into dst), in one launch."""
+        table = array("q")
+        for first, rows, cursor in runs:
+            table.append(rows)
+            table.append(cursor)
+            table.extend([src + first * row for src, row in zip(sources, self.row_bytes)])
+        self._launch(table, len(runs), max(rows for _, rows, _ in runs), dst, to_pool=True)
 
     def gather(self, pages: torch.Tensor, starts: list[int], rows: int, hosts: list[int], offsets: list[int]) -> None:
         """`SsdTier._gather_spans`: `rows` rows from pages[start:] for each start, into the pinned payload at each of
@@ -327,15 +345,19 @@ class SsdTier:
         self.extra_pages = list(extra_pages)  # (name, per-page tensor) beside the KV, e.g. the MTP draft layer's KV
         self._row = kv_pool.row_bytes + sum(t[0].numel() * t.element_size() for _, t in self.extra_pages)
         self._copy = _RowCopy(self._kv_targets(), device) if device.type == "cuda" else None
-        # two halves, each chunk_bytes or one whole tail (a block of KV, the slot's state and a drafter payload), reused by
-        # every restore; sized here, never grown mid-restore, where a failure on one rank would leave the other waiting
-        tail = self.block * self._row + state_pool.bytes_per_slot + 32 * MIB
+        self.sliding = kv_pool.sliding  # the sliding-window layers' pool, or None
+        self._window = self.sliding.window if self.sliding is not None else 0  # a tail's window rows (0: none)
+        self._window_copy = _RowCopy(self._window_targets(), device) if device.type == "cuda" and self._window else None
+        # two halves, each chunk_bytes or one whole tail (a block of KV, the window's, the slot's state and a drafter
+        # payload), reused by every restore; sized here, never grown mid-restore, where a failure on one rank would leave
+        # the other waiting
+        tail = self.block * self._row + self._window_payload(self._window)[1] + state_pool.bytes_per_slot + 32 * MIB
         self._staging = Staging(2 * max(self.chunk_bytes, _pad(tail)), device)
         self._layouts: dict = {}  # expected segment layouts by (kind, rows, aux counts); the pools' geometry is fixed
         self._payloads: dict = {}  # payload layouts by row count (`_payload`)
         # what the largest tail holds against the staging limit (a block of KV less a token, a slot's state, and the
         # largest drafter payload written so far): background gathers leave it free for eviction's tail
-        self._tail_room = self._tail_charge(self.block - 1, [t for _, t in self._state(0)])
+        self._tail_room = self._tail_charge(self.block - 1, [t for _, t in self._state(0)], self._window)
         # asynchronous restores (`restore_async`): one at a time; a worker thread reads, the engine thread scatters
         self._worker = ThreadPoolExecutor(1, thread_name_prefix="hibana-ssd-restore")
         self._job: _Restore | None = None  # the restore in flight
@@ -349,16 +371,18 @@ class SsdTier:
 
     @staticmethod
     def memory_bound(target, block: int, extra_page_bytes: int = 0, staging_bytes: int = STAGING_BYTES,
-                     chunk_bytes: int = CHUNK_BYTES) -> int:
+                     chunk_bytes: int = CHUNK_BYTES, window_bytes: int = 0) -> int:
         """Pinned host memory the tier can hold, for the pool plan: the restore
         buffer's two halves (each chunk_bytes, or one whole tail object if that
         is larger: a block of KV and a snapshot), the backup staging (at least
         one whole object), the snapshot a tail gather copies and the copy
         tables (`_RowCopy`). The context length does not change it: restores
-        stream through the halves chunk by chunk."""
-        tail = block * (target.kv_bytes_per_token + extra_page_bytes) + target.state_bytes_per_slot + 32 * MIB  # + header, draft state
-        return (2 * max(chunk_bytes, tail) + max(staging_bytes, tail) + target.state_bytes_per_slot
-                + _RowCopy.SLOTS * _RowCopy.SLOT_BYTES)
+        stream through the halves chunk by chunk. `window_bytes`: what a tail's window holds (a sliding pool: a block
+        then holds the full layers' rows alone)."""
+        row = target.split_kv_bytes()[0] if window_bytes else target.kv_bytes_per_token
+        tail = block * (row + extra_page_bytes) + window_bytes + target.state_bytes_per_slot + 32 * MIB  # + header, draft state
+        tables = (2 if window_bytes else 1) * _RowCopy.SLOTS * _RowCopy.SLOT_BYTES  # the window's copies have their own
+        return 2 * max(chunk_bytes, tail) + max(staging_bytes, tail) + target.state_bytes_per_slot + tables
 
     @contextlib.contextmanager
     def _copying(self):
@@ -719,6 +743,10 @@ class SsdTier:
         """The state slot the restore in flight fills (`RadixCache.check`): neither free nor any node's yet."""
         return [("restore", self._job.slot)] if self._job is not None else []
 
+    def window_holders(self) -> list[int]:
+        """The full pages the in-flight restore gave window pages to (one reference each, `StateManager.check`)."""
+        return list(self._job.window) if self._job is not None else []
+
     def owned_pages(self) -> list[int]:
         """The KV pages the restore in flight fills (`StateManager.check`): neither free nor any node's yet."""
         return list(self._job.page_ids) if self._job is not None else []
@@ -753,13 +781,42 @@ class SsdTier:
         return ([("conv", sp.conv_all[:, slot]), ("ssm", sp.ssm_all[:, slot])]
                 + [(f"pool.{name}", t[slot]) for name, t in sp.aux.items()])
 
-    def _tail_charge(self, rows: int, state: list[torch.Tensor]) -> int:
-        """What a tail of `rows` KV rows (one host buffer) and the `state` tensors (one each) holds against the
-        staging limit, as `_submit` charges it."""
-        return _charge(self._tail_sizes(rows, state), self.device.type == "cuda")
+    def _tail_charge(self, rows: int, state: list[torch.Tensor], window_rows: int = 0) -> int:
+        """What a tail of `rows` KV rows (one host buffer), `window_rows` window rows (another) and the `state`
+        tensors (one each) holds against the staging limit, as `_submit` charges it."""
+        return _charge(self._tail_sizes(rows, state, window_rows), self.device.type == "cuda")
 
-    def _tail_sizes(self, rows: int, state: list[torch.Tensor]) -> list[int]:
-        return ([self._payload(rows)[1]] if rows else []) + [t.numel() * t.element_size() for t in state]
+    def _tail_sizes(self, rows: int, state: list[torch.Tensor], window_rows: int = 0) -> list[int]:
+        return (([self._payload(rows)[1]] if rows else []) + ([self._window_payload(window_rows)[1]] if window_rows else [])
+                + [t.numel() * t.element_size() for t in state])
+
+    def _window_payload(self, rows: int):
+        """The window segments of a tail of `rows` window rows: per window layer pool (name, pool, offset, bytes), and
+        the padded total (`_payload`'s layout, over the window pool)."""
+        layout, total = [], 0
+        for name, pool in self._window_targets():
+            n = rows * pool[0].numel() * pool.element_size()
+            layout.append((name, pool, total, n))
+            total += _seg_pad(n)
+        return layout, total
+
+    def _gather_window(self, leaf: Node, rows: int) -> list[tuple[str, torch.Tensor]]:
+        """The sliding layers' K/V of the `rows` tokens before leaf's end (its snapshot holds their window pages), into
+        one pinned host buffer laid out as `_window_payload`; the segments, views of it."""
+        sliding = self.sliding
+        windows = [sliding.page(p) for p in window_tail(leaf, rows)]
+        assert len(windows) == rows and all(windows), "a stored snapshot's window without its window pages"
+        layout, total = self._window_payload(rows)
+        cuda = self.device.type == "cuda"
+        padded = any(n % SEG_ALIGN for *_, n in layout)  # a file's padding is zero: fill only then
+        host = (torch.zeros if padded else torch.empty)(total, dtype=torch.uint8, pin_memory=cuda)
+        pages = torch.tensor(windows, dtype=torch.int32, device=self.device)
+        if self._window_copy is not None:
+            self._window_copy.gather(pages, [0], rows, [host.data_ptr()], [at for _, _, at, _ in layout])
+        else:
+            for _, pool, at, n in layout:
+                host[at:at + n].copy_(pool.view(torch.uint8).index_select(0, pages.long()).view(-1))
+        return [(name, host[at:at + n].view(pool.dtype).view(rows, *pool.shape[1:])) for name, pool, at, n in layout]
 
     def _write_tail(self, leaf: Node, end: int, wait: bool = False) -> bool:
         if leaf.tail is not None and leaf.tail.nbytes >= 0:
@@ -786,8 +843,9 @@ class SsdTier:
                 continue
             scalars[str(identity)] = [x for x in payload if not torch.is_tensor(x)]
             state += [(f"aux.{identity}.{i}", x) for i, x in enumerate(t for t in payload if torch.is_tensor(t))]
-        nbytes = self._tail_charge(end - whole, [t for _, t in state])
-        self._tail_room = max(self._tail_room, self._tail_charge(self.block - 1, [t for _, t in state]))
+        window_rows = min(self._window, end)
+        nbytes = self._tail_charge(end - whole, [t for _, t in state], window_rows)
+        self._tail_room = max(self._tail_room, self._tail_charge(self.block - 1, [t for _, t in state], self._window))
         if not self._room(nbytes, wait):
             return False
         # `_queue_blocks` queues the full blocks; gather the partial block only once the whole tail has room.
@@ -796,11 +854,13 @@ class SsdTier:
             if got is None:
                 return False
             tokens, segs, _ = got
+            if window_rows:
+                segs += self._gather_window(leaf, window_rows)
             segs += [(name, _to_host(t, cuda)) for name, t in state]
             leaf.tail = SsdRef(key.hex())
             self._tail_nodes[key.hex()] = leaf
             self._submit("tail", key, last, whole, tokens, segs, leaf.tail, scalars,
-                         held=self._tail_sizes(end - whole, [t for _, t in state]))
+                         held=self._tail_sizes(end - whole, [t for _, t in state], window_rows))
         self.tails += 1
         return True
 
@@ -1095,15 +1155,21 @@ class SsdTier:
         with cache._lock_node(m.node):  # the request's own L1 resume point is not evicted for its restore
             job.lock = cache.lock(job.node, owner=job)
             try:
-                if not cache.fits(need, 2):
+                if not cache.fits(need, 2) or (self.sliding is not None and not self._window_room(cache, hit, r)):
                     cache.unlock(job.lock)
                     return None
                 cache.evict(need_pages=need, need_slots=2)
                 job.pages, job.page_ids = self.kv_pool.alloc_with_ids(r - l1)
                 job.slot = self.state_pool.alloc()
+                if self.sliding is not None:
+                    self._take_window(job, hit)
             except BaseException:
+                if job.window:
+                    self.sliding.unref(job.window)
                 if job.page_ids is not None:
                     self.kv_pool.free_ids(job.page_ids)
+                if job.slot >= 0:
+                    self.state_pool.free(job.slot)
                 cache.unlock(job.lock)
                 raise
         job.resident = [n.pages for n in hit.path if n.in_l1]  # a prefix of the path, locked
@@ -1159,6 +1225,59 @@ class SsdTier:
                 tail = got[-1][1]
         return tail, lost, sum(sizes) if not lost else 0, t_read
 
+    def _window_span(self, hit: SsdHit, r: int) -> tuple[int, list[int]]:
+        """The restored snapshot's window [lo, r): lo, and the path's L1 pages of [lo, l1) (the rest are fresh)."""
+        lo, l1 = max(0, r - self._window), hit.l1_end
+        resident: list[int] = []
+        if lo < l1:  # from the end of the path's L1 prefix back
+            nodes = [n for n in hit.path if n.in_l1]
+            while nodes and len(resident) < l1 - lo:
+                n = nodes.pop()
+                resident[:0] = n.page_ids if n.page_ids is not None else n.pages.tolist()
+            resident = resident[len(resident) - (l1 - lo):]
+        return lo, resident
+
+    def _window_room(self, cache: RadixCache, hit: SsdHit, r: int) -> bool:
+        """Whether the window pages a restore to r needs are free, after evicting unlocked snapshots for them: before
+        anything is evicted for its KV pages and slot. Later evictions keep it true: a resident page that loses its
+        window page to one frees that page as it adds one to the need."""
+        lo, resident = self._window_span(hit, r)
+        need = sum(not self.sliding.has(p) for p in resident) + r - max(lo, hit.l1_end)
+        if self.sliding.free_count < need:
+            cache.evict(need_window=need)
+        return self.sliding.free_count >= need
+
+    def _take_window(self, job: "_Restore", hit: SsdHit) -> None:
+        """Window pages for the restored snapshot's window positions that have none (`_window_room` made room): the
+        path's L1 pages there and the job's fresh pages; the job holds them until `_finish`."""
+        lo, resident = self._window_span(hit, job.r)
+        full = resident + job.page_ids[max(0, lo - job.l1):]
+        rows = [i for i, p in enumerate(full) if not self.sliding.has(p)]
+        missing = [full[i] for i in rows]
+        self.sliding.alloc(missing)  # the job holds them only once they are its
+        job.window, job.window_rows = missing, rows
+
+    def _put_window(self, segments: dict, job: "_Restore") -> None:
+        """The tail's window rows into the window pages the job gave out (never into one that already existed), on the
+        GPU in one launch (`_RowCopy.put`), a run of consecutive rows per table entry."""
+        if not job.window:
+            return
+        pages = torch.tensor([self.sliding.page(p) for p in job.window], dtype=torch.int64).to(self.device)
+        targets = self._window_targets()
+        if self._window_copy is not None:
+            runs, rows = [], job.window_rows
+            for cursor, row in enumerate(rows):
+                if runs and row == rows[cursor - 1] + 1:
+                    first, n, at = runs[-1]
+                    runs[-1] = (first, n + 1, at)
+                else:
+                    runs.append((row, 1, cursor))
+            self._window_copy.put([segments[name].data_ptr() for name, _ in targets], runs, pages)
+            return
+        rows = torch.tensor(job.window_rows, dtype=torch.int64)
+        for name, pool in targets:
+            pool.view(torch.uint8).index_copy_(0, pages, segments[name].view(torch.uint8).index_select(0, rows))
+
     def _scatter_landed(self, job: "_Restore", scatter: bool = True) -> None:
         """The engine thread: scatter every chunk that landed into the restore's pages, on the main stream (ahead of
         any kernel that reads them), and let the reader reuse its half once the scatter has read it. Without
@@ -1202,16 +1321,23 @@ class SsdTier:
         try:
             if all(intact):
                 st = self._staging
-                aux = self._put_state((tail[0], self.store.segments(tail[0], st.base, tail[1])), job.slot)
+                segments = self.store.segments(tail[0], st.base, tail[1])
+                aux = self._put_state((tail[0], segments), job.slot)
+                self._put_window(segments, job)
                 if self.device.type == "cuda":
                     self._staging_free = torch.cuda.Event()
                     self._staging_free.record()  # the next restore's reads wait for this import before refilling it
                 ids, l1, r = job.ids, job.l1, job.r
+                moved = []
                 new_start = cache.insert(ids[:r], torch.cat([*job.resident, job.pages]),
-                                         [Snapshot(job.slot, r, auxiliary=aux)], page_ids=[-1] * l1 + job.page_ids)
+                                         [Snapshot(job.slot, r, auxiliary=aux)], page_ids=[-1] * l1 + job.page_ids, moved=moved)
+                inserted = True
+                if job.window:  # the snapshot holds its window now; window pages moved to the tree's copies went already
+                    gone = {src for src, _ in moved}
+                    self.sliding.unref([p for p in job.window if p not in gone])
+                    job.window = []
                 if new_start > l1:  # another request brought part of the path back meanwhile: those pages are duplicates
                     self.kv_pool.free_ids(job.page_ids[:new_start - l1])
-                inserted = True
             else:
                 for (kind, ref, *_), ok in zip(job.parts, intact):
                     if not ok:
@@ -1219,6 +1345,9 @@ class SsdTier:
                 self.restore_fails += 1
         finally:
             if not inserted:
+                if job.window:
+                    self.sliding.unref(job.window)
+                    job.window = []
                 self.kv_pool.free_ids(job.page_ids)
                 self.state_pool.free(job.slot)
             if inserted and keep and not job.orphan:
@@ -1272,6 +1401,9 @@ class SsdTier:
         if job is not None:
             self._drive(job, scatter=False)
             job.future.result()
+            if job.window:
+                self.sliding.unref(job.window)
+                job.window = []
             self.kv_pool.free_ids(job.page_ids)
             self.state_pool.free(job.slot)
             cache.unlock(job.lock)
@@ -1309,9 +1441,17 @@ class SsdTier:
         return sizes, stride, half, chunks
 
     def _kv_targets(self):
+        """What a block stores a row of per token: the KV pool's layers (the sliding pool's are a tail's alone), its
+        page aux rows, and the extra per-page tensors."""
         kvp = self.kv_pool
         out = [(f"kv.{j}.{t}", pool) for j, lid in enumerate(kvp.layer_ids) for t, pool in (("k", kvp.k[lid]), ("v", kvp.v[lid]))]
         return out + [(f"paux.{name}", pool) for name, pool in kvp.page_aux.items()] + self.extra_pages
+
+    def _window_targets(self):
+        """The sliding pool's layers, by window page (a tail's window segments)."""
+        sliding = self.kv_pool.sliding
+        layers = sorted(sliding.layers) if sliding is not None else ()
+        return [(f"win.{j}.{t}", pool) for j, lid in enumerate(layers) for t, pool in (("k", sliding.k[lid]), ("v", sliding.v[lid]))]
 
     def _valid_layout(self, header: Header) -> bool:
         """The store checks that the segments add up; this checks them against
@@ -1320,9 +1460,12 @@ class SsdTier:
         if header.start % self.block or (rows != self.block if header.kind == "kv" else rows >= self.block):
             return False
         sp = self.state_pool
-        layout = (header.kind, rows, len(self.kv_pool.page_aux), len(sp.aux))
+        window_rows = min(self._window, header.start + rows) if header.kind == "tail" else 0
+        layout = (header.kind, rows, len(self.kv_pool.page_aux), len(sp.aux), window_rows)
         if (expected := self._layouts.get(layout)) is None:
             expected = {name: (_dtype_name(t), [rows, *t.shape[1:]]) for name, t in self._kv_targets()} if rows else {}
+            if window_rows:
+                expected.update({name: (_dtype_name(t), [window_rows, *t.shape[1:]]) for name, t in self._window_targets()})
             if header.kind == "tail":
                 expected.update({name: (_dtype_name(t), [t.shape[0], *t.shape[2:]])
                                  for name, t in (("conv", sp.conv_all), ("ssm", sp.ssm_all))})
