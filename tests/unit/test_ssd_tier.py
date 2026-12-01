@@ -1427,3 +1427,104 @@ def test_the_scheduler_head_admits_without_a_synchronous_restore_while_another_r
     a = Request(prompt_ids=a_ids, params=SamplingParams(max_new_tokens=4, stop_token_ids=()))
     state.admit(a, a_ids)  # not prefetched: a direct caller's admission
     assert a.prefix_len == len(IDS) and not tier._held
+
+
+# ---- a sliding pool (`KvPool.sliding`): a tail stores the window before its end ----
+SSD_WINDOW = 48
+
+
+def window_engine(tmp_path, pages=4096, window_pages=512):
+    target = dataclasses.replace(TINY, window_layer_ids=(3,), sliding_window=SSD_WINDOW)
+    kv = CpuKvPool(pages, CPU, target=target, window_pages=window_pages)
+    sp = StatePool(8, CPU, target=target)
+    cache = RadixCache(kv, sp, CPU)
+    tier = SsdTier(SsdStore(tmp_path, IDENTITY, block=BLOCK), kv, sp, CPU, 2**30, min_tokens=BLOCK, min_hit=BLOCK,
+                   chunk_bytes=ssd.CHUNK_BYTES)
+    cache.ssd = tier
+    return cache, tier, kv, sp
+
+
+def window_layers(kv, pages):
+    """(pool, rows) of every layer's K and V for full `pages`: the KV pool's by page, the sliding pool's by the window
+    pages of the last `SSD_WINDOW`."""
+    window = kv.sliding.map_pages(pages[-SSD_WINDOW:]).long()
+    return ([(pool, pages.long()) for lid in kv.layer_ids for pool in (kv.k[lid], kv.v[lid])]
+            + [(pool, window) for lid in sorted(kv.sliding.layers) for pool in kv.sliding.cache(lid)])
+
+
+def window_release(cache, tier, kv, sp, ids, seed):
+    """A finished request's sequence into the tree with a snapshot at its end, its K/V and window random: what the
+    request held (its last window's window pages) goes to the snapshot. Returns the snapshot's bytes."""
+    pages, page_ids = kv.alloc_with_ids(len(ids))
+    slot = sp.alloc()
+    kv.sliding.alloc(page_ids[-SSD_WINDOW:])
+    g = torch.Generator().manual_seed(seed)
+    for pool, rows in window_layers(kv, pages):
+        pool.view(torch.uint8)[rows] = torch.randint(0, 120, (len(rows), *pool.shape[1:]), generator=g, dtype=torch.uint8)
+    sp.conv_all[:, slot] = torch.randn(sp.conv_all[:, slot].shape, generator=g).to(torch.bfloat16)
+    cache.insert(ids, pages, snaps({len(ids): slot}, spare=True), page_ids=page_ids)
+    kv.sliding.unref(page_ids[-SSD_WINDOW:])
+    tier.backup(cache, ids, (len(ids),))
+    return window_bytes(cache, kv, sp, ids)
+
+
+def window_bytes(cache, kv, sp, ids):
+    m = cache.match(ids, touch=False)
+    assert m.length == len(ids)
+    return [pool[rows].view(torch.uint8).clone() for pool, rows in window_layers(kv, m.pages)] + [sp.conv_all[:, m.snapshot_slot].clone()]
+
+
+def window_check(cache, kv, others=()):
+    kv.sliding.check(cache.window_holders() + cache.ssd.window_holders() + list(others))
+
+
+def test_a_tail_restores_its_snapshots_window_byte_exact(tmp_path):
+    cache, tier, kv, sp = window_engine(tmp_path)
+    free = kv.sliding.num_pages - 1
+    before = window_release(cache, tier, kv, sp, IDS, seed=3)
+    window_check(cache, kv)
+    assert kv.sliding.free_count == free - SSD_WINDOW
+    settle(cache, tier)
+    evict_all(cache, kv)
+    settle(cache, tier)
+    assert cache.cached_tokens == 0 and kv.sliding.free_count == free  # demoted: its window went too
+    assert tier.restore(cache, IDS + [7]) == len(IDS)
+    window_check(cache, kv)
+    assert kv.sliding.free_count == free - SSD_WINDOW
+    assert same(window_bytes(cache, kv, sp, IDS), before)
+
+
+def test_a_restore_gives_resident_pages_their_window_back(tmp_path):
+    """Slot pressure took the snapshot and kept the pages (its window pages went with it): a restore reads only the
+    tail and gives those resident pages window pages again, filled from it."""
+    cache, tier, kv, sp = window_engine(tmp_path)
+    before = window_release(cache, tier, kv, sp, IDS + [5], seed=4)
+    settle(cache, tier)  # the tail is written through
+    node = cache.node_at(IDS + [5])
+    cache.insert(IDS + [5, 6], torch.cat([cache.path_pages(node), kv.alloc(1)]), [])  # keeps the node interior
+    drop_snapshot(cache, sp, node)
+    assert kv.sliding.free_count == kv.sliding.num_pages - 1 and cache.match(IDS + [5, 9]).length == 0
+    assert tier.restore(cache, IDS + [5, 9]) == len(IDS) + 1
+    window_check(cache, kv)
+    assert same(window_bytes(cache, kv, sp, IDS + [5]), before)
+
+
+def test_a_restore_without_window_room_evicts_nothing_for_its_pages(tmp_path):
+    """A is on the SSD alone; B is in L1 with its tail stored and no snapshot, so its pages are what A's restore would
+    evict, and they hold no window pages. With the sliding pool held elsewhere, the restore gives up before it evicts B."""
+    cache, tier, kv, sp = window_engine(tmp_path, pages=2 * len(IDS) + 200)
+    window_release(cache, tier, kv, sp, IDS, seed=5)
+    settle(cache, tier)
+    evict_all(cache, kv)
+    settle(cache, tier)
+    b = list(range(5000, 5000 + len(IDS)))
+    window_release(cache, tier, kv, sp, b, seed=6)
+    settle(cache, tier)
+    drop_snapshot(cache, sp, cache.node_at(b))
+    _, held = kv.alloc_with_ids(kv.free_count - 100)  # what other requests hold: pages, and window pages from them
+    kv.sliding.alloc(held[:kv.sliding.free_count - 10])
+    cached, free = cache.cached_tokens, kv.free_count
+    assert free < len(IDS) < free + cached and kv.sliding.free_count < SSD_WINDOW  # the restore would evict B, and fail
+    assert tier.restore(cache, IDS + [7]) == 0
+    assert cache.cached_tokens == cached and kv.free_count == free and cache.node_at(b).in_l1
+    window_check(cache, kv, held[:kv.sliding.num_pages - 11])
