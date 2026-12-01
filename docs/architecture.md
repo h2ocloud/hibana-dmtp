@@ -13,7 +13,7 @@ engine/     loop (engine thread, request tickets) and scheduler (admission, chun
             spec (draft -> verify -> accept), accept/rejection (acceptance rules), depth (draft depth per batch)
             graphs, spec_graphs, accept_graphs, graph_set (CUDA graphs); grammar (constrained output)
             config (EngineConfig), contracts, traces
-cache/      KV pool, state pool, radix prefix cache (GPU and SSD), request state, SSD tier and store, ledger,
+cache/      KV pool and sliding-window pool, state pool, radix prefix cache (GPU and SSD), request state, SSD tier and store, ledger,
             speculation memory budget
 model/      Qwen38 (the 27B) and its layers; flashnext/, nemotron/ (Super), bolt/ and inkling/; mtp.py (27B MTP head);
             parallel_draft.py (DFlash2 body); lilicorr.py (Bolt's LiLiCorr draft); draft_linear.py

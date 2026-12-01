@@ -24,6 +24,7 @@ import triton.language as tl
 from hibana.kernels.inkling_prefill import _fp8_rows, _sigmoid
 
 MAX_STEPS = 21  # rows a sequence a program holds: 64 packed rows of three query heads
+WINDOW_BLOCK_N = 32  # keys a block of a sliding layer's launch (and of one-row decode's): its keys start on one
 LOG2E = tl.constexpr(1.4426950408889634)  # scores in log2 units: exp2 instead of exp
 
 
@@ -182,9 +183,9 @@ def _launches(seqs: int, steps: int, kv_heads: int, window: int | None) -> list[
         splits *= 2
     wide = steps * 3 > 32  # 64 packed rows: at 21 rows three stages of bias blocks pass the 99 KB of shared memory (101,504 B)
     if steps == 1:
-        return [(0, splits, 32, 2, 4)]
+        return [(0, splits, WINDOW_BLOCK_N, 2, 4)]
     if window:
-        return [(0, splits, 32, 2 if wide else 3, 4)]
+        return [(0, splits, WINDOW_BLOCK_N, 2 if wide else 3, 4)]
     return [(1, splits, 128, 3, 8 if wide else 4), (2, splits, 32, 2 if wide else 3, 4)]
 
 
@@ -227,3 +228,41 @@ def attention(q: torch.Tensor, states: torch.Tensor | None, proj: torch.Tensor |
         _attention_merge[(rows * heads,)](part, stat, sink, gate_rows, out, gate_stride, gate_offset, SPLITS=total,
                                           SPLITS_P2=triton.next_power_of_2(total), D=dim, H=heads, GATED=gated, num_warps=4)
     return out
+
+
+@triton.jit
+def _window_indices(Indptr, Indices, RowLen, Map, Out, OutPages, OutWindow, steps, window, BLOCK: tl.constexpr,
+                    KEY_BLOCK: tl.constexpr, STEPS_P2: tl.constexpr):
+    """grid (sequences, blocks): a sequence's window pages at the positions a sliding layer's attention reads (from the
+    block that holds its first row's first key, as `_attention_split` starts, through its last row); block 0 also maps
+    the sequence's rows' own pages."""
+    seq = tl.program_id(0)
+    blk = tl.program_id(1)
+    base = tl.load(Indptr + seq)
+    lo = tl.maximum(tl.load(RowLen + seq * steps) - window, 0) // KEY_BLOCK * KEY_BLOCK
+    hi = tl.load(RowLen + seq * steps + steps - 1)
+    at = lo + blk * BLOCK + tl.arange(0, BLOCK)
+    live = at < hi
+    page = tl.load(Indices + base + at, mask=live, other=0)
+    tl.store(Out + base + at, tl.load(Map + page, mask=live, other=0), mask=live)
+    if blk == 0:
+        r = tl.arange(0, STEPS_P2)
+        own = r < steps
+        row = seq * steps + r
+        tl.store(OutWindow + row, tl.load(Map + tl.load(OutPages + row, mask=own, other=0), mask=own, other=0), mask=own)
+
+
+def window_indices(indptr: torch.Tensor, indices: torch.Tensor, row_len: torch.Tensor, steps: int, window_map: torch.Tensor,
+                   window: int, out_pages: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """`attention`'s page lists for a sliding layer whose K/V live in a sliding pool (`cache/sliding_pool.py`), in one
+    launch: each sequence's pages by position (`indptr`, `indices`, the KV pool's) mapped through `window_map` at the
+    positions a sliding layer reads (the positions before them are left unwritten: never read), and the rows' own
+    pages `out_pages` (`steps` a sequence) mapped likewise -> (int32 like `indices`, int32 like `out_pages`)."""
+    out = torch.empty_like(indices)
+    out_window = torch.empty(out_pages.shape, dtype=torch.int32, device=out_pages.device)
+    seqs = row_len.shape[0] // steps
+    block = 256
+    _window_indices[(seqs, triton.cdiv(window + WINDOW_BLOCK_N + MAX_STEPS, block))](
+        indptr, indices, row_len, window_map, out, out_pages.contiguous(), out_window, steps, window, BLOCK=block,
+        KEY_BLOCK=WINDOW_BLOCK_N, STEPS_P2=triton.next_power_of_2(MAX_STEPS))
+    return out, out_window

@@ -343,10 +343,16 @@ class Inkling:
             decode = ctx.mode == "decode"
             wrapper = ctx.decode_wrapper if decode else ctx.paged_prefill_wrapper
             steps = 1 if decode else ctx.verify_steps
-            return Layout([], state, [], (wrapper._paged_kv_indptr_buf, wrapper._paged_kv_indices_buf),
-                          ctx.out_pages if decode else ctx.pages, ctx.slots if decode else ctx.seq_slots,
-                          (ctx.positions + 1).to(torch.int32), steps,
-                          None if decode else ctx.verify_aux_windows[STATE_NAME])
+            index = (wrapper._paged_kv_indptr_buf, wrapper._paged_kv_indices_buf)
+            out_pages, row_len = ctx.out_pages if decode else ctx.pages, (ctx.positions + 1).to(torch.int32)
+            layout = Layout([], state, [], index, out_pages, ctx.slots if decode else ctx.seq_slots, row_len, steps,
+                            None if decode else ctx.verify_aux_windows[STATE_NAME])
+            sliding = ctx.kv_pool.sliding if ctx.kv_pool is not None else None
+            if sliding is not None:  # the sliding layers' pages in their own pool, mapped once a forward
+                from hibana.kernels.inkling_attention import window_indices
+                indices, layout.window_out_pages = window_indices(*index, row_len, steps, sliding.map, sliding.window, out_pages)
+                layout.window_index = (index[0], indices)
+            return layout
         if ctx.batched:
             starts = ctx.cu_seqlens.tolist()
             seqs = [Sequence(starts[i], n, ctx.seq_prefix_lens[i], None if pages is None else pages[i], slot)
@@ -358,6 +364,12 @@ class Inkling:
             elif ctx.pages is not None:
                 own = ctx.pages if ctx.prefix_pages is None else torch.cat([ctx.prefix_pages, ctx.pages])
             seqs = [Sequence(0, rows, ctx.prefix_len, own, ctx.slot)]
+        sliding = ctx.kv_pool.sliding if ctx.kv_pool is not None else None
+        if sliding is not None:  # the window pages of what each sequence's sliding layers read
+            for seq in seqs:
+                if seq.pages is not None:
+                    seq.window_first = max(0, seq.start - sliding.window + 1)
+                    seq.window_pages = sliding.map_pages(seq.pages[seq.window_first:seq.start + seq.count])
         owners = ctx.checkpoint_seqs or [0] * len(ctx.checkpoint_slots)
         return Layout(seqs, state, list(zip(owners, ctx.checkpoint_positions, ctx.checkpoint_slots)))
 
