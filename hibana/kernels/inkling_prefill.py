@@ -646,8 +646,8 @@ def _stream_row(Rows, stride, Prev, r, C: tl.constexpr, cols, mask):
 
 
 @triton.jit
-def _conv(Rows, stride, Prev, Taps, Dynamic, Add, Y, C: tl.constexpr, HEAD: tl.constexpr, DYNAMIC: tl.constexpr, ADD: tl.constexpr,
-          OUT_F32: tl.constexpr, NORM: tl.constexpr, POST: tl.constexpr, LIMIT: tl.constexpr, BLOCK: tl.constexpr):
+def _conv(Rows, stride, Prev, Taps, Dynamic, Add, Y, Pages, C: tl.constexpr, HEAD: tl.constexpr, DYNAMIC: tl.constexpr, ADD: tl.constexpr,
+          OUT_F32: tl.constexpr, NORM: tl.constexpr, POST: tl.constexpr, LIMIT: tl.constexpr, BLOCK: tl.constexpr, POOL: tl.constexpr = False):
     t = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < C
@@ -669,7 +669,9 @@ def _conv(Rows, stride, Prev, Taps, Dynamic, Add, Y, C: tl.constexpr, HEAD: tl.c
         heads = tl.reshape(out.to(tl.float32), (BLOCK // HEAD, HEAD))
         scale = tl.rsqrt(tl.sum(heads * heads, 1) / HEAD + LIMIT)
         out = tl.reshape(heads * scale[:, None], (BLOCK,)).to(tl.bfloat16)
-    if ADD:
+    if POOL:  # straight into the row's E4M3 pool page (what `KvPool.write` stores: the BF16 row, rounded to E4M3)
+        tl.store(Y + tl.load(Pages + t).to(tl.int64) * C + cols, out.to(tl.float8e4nv), mask)
+    elif ADD:
         total = tl.load(Add + t * C + cols, mask, other=0.0).to(tl.float32) + out.to(tl.float32)
         if OUT_F32:
             tl.store(Y + t * C + cols, total, mask)
@@ -682,26 +684,30 @@ def _conv(Rows, stride, Prev, Taps, Dynamic, Add, Y, C: tl.constexpr, HEAD: tl.c
 
 
 def conv(rows: torch.Tensor, prev: torch.Tensor, taps: torch.Tensor, dynamic: torch.Tensor | None = None, add: torch.Tensor | None = None,
-         out_dtype: torch.dtype = torch.bfloat16, clip: float | None = None, rms_eps: float | None = None) -> torch.Tensor:
+         out_dtype: torch.dtype = torch.bfloat16, clip: float | None = None, rms_eps: float | None = None,
+         pool: tuple | None = None) -> torch.Tensor | None:
     """c[t] = BF16((sum_j tap_j x[t - j] + x[t]) / sqrt(taps + 1)) over a sequence: x is the stream's rows `rows` [T, C]
     BF16 (any row stride) after its three inputs before the forward, `prev` [3, C] (read in place: no joined copy).
     taps [C, 4] FP32, oldest first; with `dynamic`
     [T, C / 128, 4] (a full-attention layer's key or value stream) taps are [C, 4] by backward distance, the row's
     per-head taps are added and the divisor is sqrt(2 taps + 1). -> c; or with `add` [T, C] (FP32 or BF16) add + c,
     as `out_dtype`; or, each head of 128 apart, c clipped to an L2 norm of `clip` (keys) or RMS-normalized with
-    `rms_eps` (values), BF16."""
+    `rms_eps` (values), BF16; with `pool` = (an E4M3 cache [rows, 1, heads, 128], the rows' pages [T] int) that, as
+    E4M3, written to each row's page instead (-> None)."""
     t, c = rows.shape
     assert rows.stride(1) == 1 and prev.shape == (3, c) and prev.is_contiguous()
-    out = torch.empty((t, c), dtype=out_dtype, device=rows.device)
+    assert pool is None or (add is None and pool[0].dtype == torch.float8_e4m3fn and pool[0].is_contiguous())
+    out = pool[0] if pool is not None else torch.empty((t, c), dtype=out_dtype, device=rows.device)
     if t:
         post, limit = (1, clip) if clip is not None else (2, rms_eps) if rms_eps is not None else (0, 0.0)
         # key streams (clipped heads) in blocks of two heads: 8,192 rows of C 1,024 295 -> 142 us (sliding), 320 -> 140
         # (full, dynamic taps), bit-identical; value and MLP streams stay at 1,024 (other sizes within 4 %)
         block = 256 if post == 1 else 1024
         _conv[(t, triton.cdiv(c, block))](rows, rows.stride(0), prev, taps, taps if dynamic is None else dynamic, rows if add is None else add, out,
-                                          C=c, HEAD=128, DYNAMIC=dynamic is not None, ADD=add is not None, OUT_F32=out_dtype == torch.float32,
-                                          NORM=(9.0 if dynamic is not None else 5.0) ** 0.5, POST=post, LIMIT=limit, BLOCK=block, num_warps=4)
-    return out
+                                          taps if pool is None else pool[1], C=c, HEAD=128, DYNAMIC=dynamic is not None, ADD=add is not None,
+                                          OUT_F32=out_dtype == torch.float32, NORM=(9.0 if dynamic is not None else 5.0) ** 0.5, POST=post,
+                                          LIMIT=limit, BLOCK=block, POOL=pool is not None, num_warps=4)
+    return None if pool is not None else out
 
 
 @triton.jit
@@ -1051,6 +1057,14 @@ def attention(q: torch.Tensor, rel: torch.Tensor, proj: torch.Tensor, pq: torch.
     A tile of up to 42 tokens (their three query heads of one KV head) streams its key blocks through two tensor-core
     products with an online softmax between, as vLLM's SM12x attention does (see THIRD_PARTY_NOTICES.md)."""
     tokens, heads, dim = q.shape
+    if tokens and window and k.dtype == torch.float8_e4m3fn and rel.shape[2] != proj.shape[1]:
+        # a sliding-window layer on an E4M3 pool: the CUDA kernel (csrc/inkling.cu `prefill_swa`). 8,192-token chunks
+        # 3.86 -> 2.16 ms a visit (0 keys before them), 4.17 -> 2.24 (24K before), 2,048 tokens 1.25 -> 0.65
+        from hibana.kernels.inkling import _module
+        none = q.new_empty(0)
+        res = _module().prefill_swa(q, rel, proj.t().contiguous(), pq, gate_at, sink_at, k, v, index, q_start, k_start, window, scale, peaks,
+                                    none, none, 0.0, 0.0)
+        return (res[0], res[1]) if peaks else res[0]
     group = heads // k.shape[1]
     out = torch.empty_like(q)
     if tokens:
@@ -1086,6 +1100,19 @@ def attention(q: torch.Tensor, rel: torch.Tensor, proj: torch.Tensor, pq: torch.
     elif peaks:
         tiles = torch.zeros(1, dtype=torch.float32, device=q.device)
     return (out, tiles) if peaks else out
+
+
+def attention_raw(pq: torch.Tensor, q_scale: torch.Tensor, r_scale: torch.Tensor, clip_q: float, clip_r: float, proj: torch.Tensor, gate_at: int,
+                  sink_at: int, k: torch.Tensor, v: torch.Tensor, index: torch.Tensor, q_start: int, k_start: int, window: int, scale: float,
+                  peaks: bool = False):
+    """`attention` of a sliding-window layer on an E4M3 pool straight from the query projection pq: the CUDA kernel
+    scales and clips the queries and relative states itself (`queries` without tau), so they are never written:
+    8,192 tokens save `queries`' 0.6 ms a visit."""
+    from hibana.kernels.inkling import _module
+    none = pq.new_empty(0)
+    res = _module().prefill_swa(none, none, proj.t().contiguous(), pq, gate_at, sink_at, k, v, index, q_start, k_start, window, scale, peaks,
+                                q_scale, r_scale, clip_q, clip_r)
+    return (res[0], res[1]) if peaks else res[0]
 
 
 @triton.jit

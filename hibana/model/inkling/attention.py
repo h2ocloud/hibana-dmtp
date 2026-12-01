@@ -144,22 +144,24 @@ def _per_head(x: torch.Tensor, clip: float | None, rms_eps: float | None) -> tor
 
 
 def static_conv(x: torch.Tensor, taps: torch.Tensor, layout: Layout, visit: int, stream: str, add: torch.Tensor | None = None,
-                out_dtype: torch.dtype | None = None, clip: float | None = None, rms_eps: float | None = None) -> torch.Tensor:
+                out_dtype: torch.dtype | None = None, clip: float | None = None, rms_eps: float | None = None,
+                pool: torch.Tensor | None = None) -> torch.Tensor | None:
     """c = BF16((conv(x) + x) / sqrt(kernel + 1)) with per-channel taps [C, 4] (FP32, the current token last); with
     `add`, add + c as `out_dtype`; with `clip` or `rms_eps` (a key or value stream), c with each head clipped or
-    RMS-normalized."""
+    RMS-normalized; with `pool` (an E4M3 cache) that written to the sequences' pages instead (-> None)."""
     streams = stream_rows(x, layout, visit, stream)
     if FUSED and x.is_cuda:
         parts = [prefill.conv(rows, prev, taps, add=None if add is None else add[seq.row:seq.row + seq.count], out_dtype=out_dtype or x.dtype,
-                              clip=clip, rms_eps=rms_eps) for (prev, rows), seq in zip(streams, layout.seqs)]
-        return parts[0] if len(parts) == 1 else torch.cat(parts)
+                              clip=clip, rms_eps=rms_eps, pool=None if pool is None else (pool, seq.pages[seq.start:seq.start + seq.count]))
+                 for (prev, rows), seq in zip(streams, layout.seqs)]
+        return None if pool is not None else parts[0] if len(parts) == 1 else torch.cat(parts)
     win = torch.cat([joined(*stream).unfold(0, c.CONV_KERNEL, 1) for stream in streams])
     out = (((win.float() * taps).sum(-1) + x.float()) / math.sqrt(c.CONV_KERNEL + 1)).to(x.dtype)
     return _joined(_per_head(out, clip, rms_eps), add, out_dtype)
 
 
 def dynamic_conv(x: torch.Tensor, static: torch.Tensor, dynamic: torch.Tensor, layout: Layout, visit: int, stream: str,
-                 clip: float | None = None, rms_eps: float | None = None) -> torch.Tensor:
+                 clip: float | None = None, rms_eps: float | None = None, pool: torch.Tensor | None = None) -> torch.Tensor | None:
     """A full-attention layer's key or value convolution: taps = static [heads, head_dim, 4] + the row's own
     `dynamic` [T, heads, 4], both indexed by backward distance; (conv(x) + x) / sqrt(2 kernel + 1), as BF16, then each
     head clipped (`clip`) or RMS-normalized (`rms_eps`)."""
@@ -168,8 +170,9 @@ def dynamic_conv(x: torch.Tensor, static: torch.Tensor, dynamic: torch.Tensor, l
     if FUSED and x.is_cuda:
         dynamic = dynamic.contiguous()
         parts = [prefill.conv(rows, prev, static.view(-1, c.CONV_KERNEL), dynamic=dynamic[seq.row:seq.row + seq.count], clip=clip,
-                              rms_eps=rms_eps) for (prev, rows), seq in zip(streams, layout.seqs)]
-        return parts[0] if len(parts) == 1 else torch.cat(parts)
+                              rms_eps=rms_eps, pool=None if pool is None else (pool, seq.pages[seq.start:seq.start + seq.count]))
+                 for (prev, rows), seq in zip(streams, layout.seqs)]
+        return None if pool is not None else parts[0] if len(parts) == 1 else torch.cat(parts)
     win = torch.cat([joined(*stream).unfold(0, c.CONV_KERNEL, 1) for stream in streams]).flip(-1).float().view(t, c.NUM_KV_HEADS, c.HEAD_DIM, c.CONV_KERNEL)
     taps = static + dynamic.float().view(t, c.NUM_KV_HEADS, 1, c.CONV_KERNEL)
     return _per_head((((win * taps).sum(-1).view(t, -1) + x.float()) / math.sqrt(2 * c.CONV_KERNEL + 1)).to(x.dtype), clip, rms_eps)
@@ -335,7 +338,14 @@ class Attention:
         window = c.SLIDING_WINDOW if self.local else None
         pq = self.query(xq)
         gate_at, sink_at = self.q_size + self.r_size, 2 * self.q_size + self.r_size
-        if fused:  # one launch: the scales, clips, tau and the bias product
+        # an E4M3 pool every sequence has pages in: the key and value convolutions write it themselves, and a sliding
+        # layer's CUDA attention reads pq and scales and clips the queries itself
+        to_pool = (fused and kv_pool is not None and kv_pool.cache(visit)[0].dtype == torch.float8_e4m3fn and kv_pool.rounding is None
+                   and not kv_pool.nvfp4 and all(seq.pages is not None for seq in layout.seqs))
+        raw = to_pool and self.local
+        if raw:
+            q = rel = None
+        elif fused:  # one launch: the scales, clips, tau and the bias product
             # a sliding layer's attention forms its keys' bias itself (every key block of its window takes it): the bias
             # table's write and read cost more than the product; a full layer keeps the table (most of its key
             # blocks are past the bias's extent, and its tiles have no room for the product's window)
@@ -351,28 +361,42 @@ class Attention:
             q = q.to(xq.dtype)
             rel = r.to(xq.dtype) @ self.rel_proj  # [T, 24, extent]
         k, v = self.wk(xk), self.wv(xv)
+        kp, vp = kv_pool.cache(visit) if to_pool else (None, None)
         if self.local:
-            k = static_conv(k, self.k_taps, layout, visit, "k", clip=c.QK_CLIP)
-            v = static_conv(v, self.v_taps, layout, visit, "v", rms_eps=c.RMS_NORM_EPS)
+            k = static_conv(k, self.k_taps, layout, visit, "k", clip=c.QK_CLIP, pool=kp)
+            v = static_conv(v, self.v_taps, layout, visit, "v", rms_eps=c.RMS_NORM_EPS, pool=vp)
         else:
             taps = c.NUM_KV_HEADS * c.CONV_KERNEL
-            k = dynamic_conv(k[:, :c.KV_SIZE].contiguous(), self.k_taps, k[:, c.KV_SIZE:c.KV_SIZE + taps], layout, visit, "k", clip=c.QK_CLIP)
-            v = dynamic_conv(v[:, :c.KV_SIZE].contiguous(), self.v_taps, v[:, c.KV_SIZE:c.KV_SIZE + taps], layout, visit, "v", rms_eps=c.RMS_NORM_EPS)
-        k, v = k.view(t, c.NUM_KV_HEADS, dim), v.view(t, c.NUM_KV_HEADS, dim)
-        gated = torch.empty_like(q)
+            k = dynamic_conv(k[:, :c.KV_SIZE].contiguous(), self.k_taps, k[:, c.KV_SIZE:c.KV_SIZE + taps], layout, visit, "k", clip=c.QK_CLIP,
+                             pool=kp)
+            v = dynamic_conv(v[:, :c.KV_SIZE].contiguous(), self.v_taps, v[:, c.KV_SIZE:c.KV_SIZE + taps], layout, visit, "v",
+                             rms_eps=c.RMS_NORM_EPS, pool=vp)
+        if not to_pool:
+            k, v = k.view(t, c.NUM_KV_HEADS, dim), v.view(t, c.NUM_KV_HEADS, dim)
+        gated = torch.empty((t, heads, dim), dtype=xq.dtype, device=xq.device)
         peaks = [] if fused and self.wo.scale is not None else None  # an FP8 output projection quantizes from the tiles' maxima
         for seq in layout.seqs:
             rows = slice(seq.row, seq.row + seq.count)
             if kv_pool is None or seq.pages is None:  # the forward's own rows are the keys
                 keys, values, first, index = k[rows].contiguous(), v[rows].contiguous(), seq.start, None
             else:
-                kv_pool.write(visit, seq.pages[seq.start:seq.start + seq.count], k[rows], v[rows])
+                if not to_pool:
+                    kv_pool.write(visit, seq.pages[seq.start:seq.start + seq.count], k[rows], v[rows])
                 first = max(0, seq.start - window + 1) if window else 0
                 index = seq.pages[first:seq.start + seq.count]
                 keys, values = kv_pool.cache(visit)
+            if raw:
+                out = prefill.attention_raw(pq[rows], self.q_scale, self.r_scale, c.QK_CLIP, c.REL_CLIP, self.rel_proj, gate_at, sink_at,
+                                            keys.view(-1, c.NUM_KV_HEADS, dim), values.view(-1, c.NUM_KV_HEADS, dim),
+                                            index.to(torch.int32).contiguous(), seq.start, first, window, dim ** -0.5, peaks=peaks is not None)
+                if peaks is not None:
+                    out, tiles = out
+                    peaks.append(tiles)
+                gated[rows] = out
+                continue
             if fused:
                 if index is None:
-                    index = torch.arange(seq.count, dtype=torch.int32, device=q.device)
+                    index = torch.arange(seq.count, dtype=torch.int32, device=xq.device)
                 out = prefill.attention(q[rows], rel[rows], self.rel_proj, pq[rows], gate_at, sink_at, keys.view(-1, c.NUM_KV_HEADS, dim),
                                         values.view(-1, c.NUM_KV_HEADS, dim), index.to(torch.int32).contiguous(), seq.start, first,
                                         window, dim ** -0.5, peaks=peaks is not None)

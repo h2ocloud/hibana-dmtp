@@ -372,7 +372,17 @@ class Inkling:
         if capture:
             out["embed"] = hidden
             out["layers"] = []
-        out["norm"] = self._visits(hidden, ctx, layout, out, capture)
+        if layout.index is None:
+            # prefill's BF16 projections through cuBLASLt, which picks SM121's TMA kernels where cuBLAS falls back to an
+            # SM80 one, bit-identical: 8,192 rows x 2,304 -> 6,560 2.82 -> 2.70 ms, 3,072 -> 2,304 1.54 -> 1.39
+            library = torch.backends.cuda.preferred_blas_library()
+            torch.backends.cuda.preferred_blas_library("cublaslt")
+            try:
+                out["norm"] = self._visits(hidden, ctx, layout, out, capture)
+            finally:
+                torch.backends.cuda.preferred_blas_library(library)
+        else:
+            out["norm"] = self._visits(hidden, ctx, layout, out, capture)
         return out
 
     def _visits(self, hidden: torch.Tensor, ctx: ForwardContext, layout: Layout, out: dict, capture: bool) -> torch.Tensor:
