@@ -48,6 +48,12 @@ def rms(x: torch.Tensor, weight: torch.Tensor | None = None, eps: float = 1e-6, 
     return _module().rms(x, none if weight is None else weight, eps, into is None, none if into is None else into, slot)
 
 
+def state(x: torch.Tensor, values: torch.Tensor, scales: torch.Tensor, slot: int, eps: float = 1e-6) -> None:
+    """A prefill block state (`prefill.States`): x [R, W] BF16 into values[:, slot] with its RMS scale in scales[:, slot],
+    so that values * scales is `rms(x, into=...)`'s FP32 state bit for bit."""
+    _module().state(x, values, scales, slot, eps)
+
+
 def conv(x: torch.Tensor, taps: torch.Tensor, state: torch.Tensor, slots: torch.Tensor, visit: int, offset: int, *, hidden: torch.Tensor | None = None,
          residual: torch.Tensor | None = None, windows: torch.Tensor | None = None, steps: int = 1) -> torch.Tensor:
     """c = BF16((conv(x) + x) / sqrt(5)) on a visit's hidden stream. With `residual`: BF16(residual + c), the next

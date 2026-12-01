@@ -67,10 +67,11 @@ def workspace_bytes(max_batch: int) -> int:
     return (128 + 256 * wide + 128 * wide) * 2**20
 
 
-def after_plan_bytes(max_batch: int) -> dict[str, int]:
-    """Hibana's own allocations after the pool plan, by part."""
+def after_plan_bytes(max_batch: int, target=None) -> dict[str, int]:
+    """Hibana's own allocations after the pool plan, by part (the cached activations `target`'s own when it sets them)."""
+    activations = (target.activation_bytes if target is not None else 0) or ACTIVATION_BYTES
     return {"workspaces": workspace_bytes(max_batch), "graphs": graph_bytes(max_batch), "first_use": FIRST_USE_BYTES,
-            "activations": ACTIVATION_BYTES}
+            "activations": activations}
 
 
 def mem_available_bytes() -> int:

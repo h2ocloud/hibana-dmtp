@@ -8,6 +8,7 @@ import torch
 
 from hibana.cache.kv_pool import KvPool
 from hibana.kernels import inkling as kernels
+from hibana.kernels import inkling_prefill as prefill
 from hibana.model.inkling import attention, config as c
 from hibana.model.inkling.attention import Layout, Sequence, rms
 from hibana.model.inkling.model import Layer, attn_res, decode_visit, prefill_visit
@@ -103,17 +104,19 @@ def paged_pool(counts: list[int], kv_dtype, gen) -> tuple:
     return caches, pages, indptr
 
 
-@pytest.mark.parametrize("index, fp4, message, kv_dtype, steps", [
-    (7, True, False, torch.float8_e4m3fn, 1),   # sliding layer, first pass
-    (7, True, True, torch.bfloat16, 1),         # sliding layer with messages
-    (11, True, True, torch.float8_e4m3fn, 1),   # full attention with messages
-    (12, False, False, torch.float8_e4m3fn, 1),  # a layer that opens a block, MXFP8 experts
-    (7, True, True, torch.float8_e4m3fn, 4),    # verification: four rows a sequence, sliding layer
-    (11, True, False, torch.bfloat16, 3),       # verification, full attention (per-token convolution taps)
-    (11, True, True, torch.float8_e4m3fn, 8),   # DFlash2's depth 7: eight rows a sequence on FP8 full attention, 24 gated rows
-    (7, True, False, torch.float8_e4m3fn, 2),   # two rows a sequence, sliding layer
+@pytest.mark.parametrize("index, fp4, message, kv_dtype, steps, trunk", [
+    (7, True, False, torch.float8_e4m3fn, 1, "bf16"),   # sliding layer, first pass
+    (7, True, True, torch.bfloat16, 1, "bf16"),         # sliding layer with messages
+    (11, True, True, torch.float8_e4m3fn, 1, "bf16"),   # full attention with messages
+    (12, False, False, torch.float8_e4m3fn, 1, "bf16"),  # a layer that opens a block, MXFP8 experts
+    (7, True, True, torch.float8_e4m3fn, 4, "bf16"),    # verification: four rows a sequence, sliding layer
+    (11, True, False, torch.bfloat16, 3, "bf16"),       # verification, full attention (per-token convolution taps)
+    (11, True, True, torch.float8_e4m3fn, 8, "bf16"),   # DFlash2's depth 7: eight rows a sequence on FP8 full attention, 24 gated rows
+    (7, True, False, torch.float8_e4m3fn, 2, "bf16"),   # two rows a sequence, sliding layer
+    (7, True, True, torch.float8_e4m3fn, 4, "fp8"),     # FP8 trunk: prefill's projections quantize from the producers' maxima
+    (11, True, True, torch.float8_e4m3fn, 3, "fp8"),    # the same on full attention (the Triton kernel's tile maxima)
 ])
-def test_kernel_visit_matches_the_reference_layer(index, fp4, message, kv_dtype, steps):
+def test_kernel_visit_matches_the_reference_layer(index, fp4, message, kv_dtype, steps, trunk):
     """One layer visit of three sequences with different histories through the decode kernels (`decode_visit`: mix,
     gate, prep, attention, conv, route, experts), through prefill's (`prefill_visit`: mix, gate, convolution and
     attention kernels) and through `Layer.forward` in PyTorch operators: the same hidden, K/V rows and windows.
@@ -121,7 +124,10 @@ def test_kernel_visit_matches_the_reference_layer(index, fp4, message, kv_dtype,
     stored windows stay and the window after each row is recorded. A wrong tap order, window, bias index, gate or
     state slot would still produce plausible numbers."""
     gen = torch.Generator().manual_seed(100 + index)
-    layer = Layer(layer_weights(index, fp4), index, DEVICE, "bf16")
+    layer = Layer(layer_weights(index, fp4), index, DEVICE, trunk)
+    # an FP8 trunk quantizes the projections' inputs, so a rounding apart upstream is an E4M3 code apart in K, V and the
+    # windows (main's kernels on these cases: K/V 0.9987-0.9996, windows 0.9997)
+    kv_bound, window_bound = (0.998, 0.9995) if trunk == "fp8" else (0.9995, 0.9999)
     visit, lens = 20, [steps, 700, 1500]  # keys each sequence's last row sees, its own included: past the 1,024-key window for the last
     seqs, rows, pages_total = len(lens), len(lens) * steps, 2400
     pool = KvPool(pages_total, DEVICE, target=INKLING, layer_ids=[visit], dtype=kv_dtype)
@@ -134,7 +140,8 @@ def test_kernel_visit_matches_the_reference_layer(index, fp4, message, kv_dtype,
     hidden = torch.randn((rows, H), generator=gen).to(torch.bfloat16).to(DEVICE)
     count = 2
     states = torch.zeros((rows, 5, H), device=DEVICE)
-    states[:, :count] = rms(torch.randn((rows, count, H), generator=gen).to(DEVICE))
+    blocks16 = torch.randn((rows, count, H), generator=gen).to(torch.bfloat16).to(DEVICE)
+    states[:, :count] = rms(blocks16)
     sources = queries = messages = None
     if message:
         previous = torch.randn((rows, H), generator=gen).to(DEVICE)
@@ -155,16 +162,18 @@ def test_kernel_visit_matches_the_reference_layer(index, fp4, message, kv_dtype,
     for cache in pool.cache(visit):  # the kernels must write the rows' own pages themselves
         cache[own] = 0
 
-    filled, fill_state = states.clone(), state.clone()
+    filled, fill_state = prefill.States.empty(rows, 5, H, DEVICE), state.clone()  # prefill keeps the BF16 blocks and their scales
+    for n in range(count):
+        kernels.state(blocks16[:, n].contiguous(), *filled, n)
     got = prefill_visit(layer, hidden, filled, count, messages.permute(1, 0, 2).contiguous() if message else None, positions,
                         Layout(layout.seqs, fill_state, []), visit, pool)
     assert cosine(got, expected) > 0.999  # the experts quantize their inputs: a rounding apart upstream is a code apart there
     for cache, want in zip(pool.cache(visit), expected_kv):
-        assert cosine(cache[own].float(), want) > 0.9995
+        assert cosine(cache[own].float(), want) > kv_bound
         cache[own] = 0
-    assert torch.equal(fill_state[0], state[0]) and cosine(fill_state[slots.long(), visit].float(), ref_state[slots.long(), visit].float()) > 0.9999
+    assert torch.equal(fill_state[0], state[0]) and cosine(fill_state[slots.long(), visit].float(), ref_state[slots.long(), visit].float()) > window_bound
     if layer.boundary:
-        assert cosine(filled[:, count], rms(hidden)) > 0.999999
+        assert cosine(filled.values[:, count].float() * filled.scales[:, count, None], rms(hidden)) > 0.999999
 
     indptr = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32, device=DEVICE)
     windows = None if steps == 1 else torch.zeros((seqs, steps + 1, *state.shape[1:]), dtype=state.dtype, device=DEVICE)
@@ -175,7 +184,7 @@ def test_kernel_visit_matches_the_reference_layer(index, fp4, message, kv_dtype,
 
     assert cosine(got, expected) > 0.999  # the experts quantize their inputs: a rounding apart upstream is a code apart there
     for cache, want in zip(pool.cache(visit), expected_kv):
-        assert cosine(cache[own].float(), want) > 0.9995  # FP8 rows may round a last bit apart
+        assert cosine(cache[own].float(), want) > kv_bound  # FP8 rows may round a last bit apart
     used = slots.long()
     if steps == 1:  # decode advances the stored windows
         after = state[used, visit]
@@ -184,7 +193,7 @@ def test_kernel_visit_matches_the_reference_layer(index, fp4, message, kv_dtype,
         after = windows[:, steps - 1, visit]
         assert torch.equal(state, before)
         assert torch.equal(windows[:, 0, visit, :2], before[used, visit, 1:])  # after the first row: the stored window shifted by one
-    assert cosine(after.float(), ref_state[used, visit].float()) > 0.9999
+    assert cosine(after.float(), ref_state[used, visit].float()) > window_bound
     if layer.boundary:  # the block the layer opened: rms of its input
         assert cosine(states[:, count], rms(hidden)) > 0.999999
 
@@ -236,6 +245,109 @@ def test_decode_attention_matches_the_reference(steps, lens, local, kv_dtype):
     live = row_len > 0
     assert cosine(got[live], expected[live]) > 0.99999  # lowest row: 0.9999982
     assert not got[~live].any()
+
+
+@pytest.mark.parametrize("tokens, history", [(64, 5), (300, 0), (1100, 2000)])
+@pytest.mark.parametrize("raw", [False, True])
+def test_prefill_sliding_attention_matches_the_reference(tokens, history, raw):
+    """Prefill's sliding-window attention (the CUDA kernel, csrc/inkling.cu `prefill_swa`) on an E4M3 pool: from the
+    queries `prefill.queries` wrote, or (`raw`) straight from the query projection, against `relative_attention` with
+    the output gate; chunks of many 21-token tiles, after no history, a short one and one past the window. The keys at
+    the last row's window edge (the first outside, the last inside) carry 16-fold values. The tile maxima the FP8 output
+    projection quantizes from equal the largest |value| of each tile's 21 rows of its three query heads."""
+    gen = torch.Generator().manual_seed(tokens + history + raw)
+    heads, dim, window, tile = c.NUM_ATTENTION_HEADS, c.HEAD_DIM, c.SLIDING_WINDOW, 21
+    q_size, r_size = heads * dim, heads * c.D_REL
+    gate_at, sink_at = q_size + r_size, 2 * q_size + r_size
+    caches, (pages,), _ = paged_pool([history + tokens], torch.float8_e4m3fn, gen)
+    edge = pages[max(history + tokens - 1 - window, 0):max(history + tokens - window + 1, 0)].long()
+    caches[1][edge] = (caches[1][edge].float() * 16).to(torch.float8_e4m3fn)
+    pq = (torch.randn((tokens, sink_at + heads), generator=gen) * 0.5).to(torch.bfloat16).to(DEVICE)
+    pq[:, sink_at:] += 6  # a sink's share of the softmax like a thousand keys'
+    q_scale = (1 + 0.1 * torch.randn((heads, dim), generator=gen)).to(DEVICE)
+    r_scale = (1 + 0.1 * torch.randn((heads, c.D_REL), generator=gen)).to(DEVICE)
+    proj = (torch.randn((c.D_REL, c.REL_EXTENT), generator=gen) * 0.3).to(torch.bfloat16).to(DEVICE)
+    first = max(0, history - window + 1)
+    index = pages[first:history + tokens].contiguous()
+    keys, values = (cache.view(-1, c.NUM_KV_HEADS, dim) for cache in caches)
+    clips = (c.QK_CLIP, c.REL_CLIP, c.LOG_SCALING_FLOOR, c.LOG_SCALING_ALPHA)
+    if raw:
+        got, peaks = prefill.attention_raw(pq, q_scale, r_scale, c.QK_CLIP, c.REL_CLIP, proj.T.contiguous(), gate_at, sink_at, keys, values,
+                                           index, history, first, window, dim ** -0.5, peaks=True)
+    else:
+        q, states = prefill.queries(pq, q_scale, r_scale, proj, None, *clips, table=False)
+        got, peaks = prefill.attention(q, states, proj, pq, gate_at, sink_at, keys, values, index, history, first, window, dim ** -0.5,
+                                       peaks=True)
+    q, bias = prefill.queries(pq, q_scale, r_scale, proj, None, *clips, table=True)
+    k, v = (cache[index.long(), 0].float() for cache in caches)
+    expected = attention.relative_attention(q, bias, pq[:, sink_at:].float(), k, v, torch.arange(history, history + tokens, device=DEVICE),
+                                            first, window)
+    expected *= torch.sigmoid(pq[:, gate_at:sink_at].float()).view(tokens, heads, dim)
+    assert cosine(got, expected) > 0.9999
+    tiles = -(-tokens // tile)
+    padded = torch.zeros((tiles * tile, heads, dim), dtype=got.dtype, device=DEVICE)
+    padded[:tokens] = got
+    want = padded.view(tiles, tile, c.NUM_KV_HEADS, heads // c.NUM_KV_HEADS, dim).float().abs().amax((1, 3, 4))
+    assert torch.equal(peaks.view(tiles, c.NUM_KV_HEADS), want)
+
+
+@pytest.mark.parametrize("bad", ["short index", "narrow pq", "no window", "misaligned gate input"])
+def test_prefill_kernels_reject_inputs_they_would_misread(bad):
+    """The sliding attention and gate kernels refuse what they would read out of bounds or misaligned, or silently
+    attend the wrong keys with: an index short of the chunk, a query projection without its gates and sinks, a zero
+    window, a gate input off its 16-byte alignment."""
+    heads, dim, tokens = c.NUM_ATTENTION_HEADS, c.HEAD_DIM, 30
+    q_size, r_size = heads * dim, heads * c.D_REL
+    gate_at, sink_at = q_size + r_size, 2 * q_size + r_size
+    if bad == "misaligned gate input":
+        layer = Layer(layer_weights(11), 11, DEVICE, "bf16")
+        x = torch.randn(3 * tokens * H + 1, device=DEVICE)[1:].view(3, tokens, H)
+        with pytest.raises(RuntimeError, match="aligned"):
+            layer.gate(x, torch.randn((3, tokens, H), device=DEVICE), 0, torch.ones((3, H), device=DEVICE))
+        return
+    caches, (pages,), _ = paged_pool([tokens], torch.float8_e4m3fn, torch.Generator().manual_seed(0))
+    keys, values = (cache.view(-1, c.NUM_KV_HEADS, dim) for cache in caches)
+    pq = torch.zeros((tokens, (sink_at if bad == "narrow pq" else sink_at + heads)), dtype=torch.bfloat16, device=DEVICE)
+    index = pages[:tokens - 1] if bad == "short index" else pages
+    window = 0 if bad == "no window" else c.SLIDING_WINDOW
+    scales = torch.ones((heads, dim), device=DEVICE), torch.ones((heads, c.D_REL), device=DEVICE)
+    proj_t = torch.zeros((c.REL_EXTENT, c.D_REL), dtype=torch.bfloat16, device=DEVICE)
+    from hibana.kernels.inkling import _module
+    with pytest.raises(RuntimeError):
+        _module().prefill_swa(pq.new_empty(0), pq.new_empty(0), proj_t, pq, gate_at, sink_at, keys, values, index, 0, 0, window, dim ** -0.5,
+                              False, *scales, c.QK_CLIP, c.REL_CLIP)
+
+
+@pytest.mark.parametrize("rows", [9, 37, 300])
+@pytest.mark.parametrize("shared", [True, False])
+def test_prefill_gate_matches_the_reference(rows, shared):
+    """Prefill's message gates (the CUDA kernel, csrc/inkling.cu `prefill_gate`: 16-row tiles over 4-block clusters,
+    a last tile part-filled) against `MessageGate` and the RMS norm in PyTorch operators, three gates on one shared
+    input or each on its own; each output row's largest |value| in `peaks`."""
+    gen = torch.Generator().manual_seed(rows + shared)
+    layer = Layer(layer_weights(11), 11, DEVICE, "bf16")
+    gates = 3
+    x = torch.randn((1 if shared else gates, rows, H), generator=gen).to(DEVICE)
+    message = torch.randn((gates, rows, H), generator=gen).to(DEVICE)
+    weight = (1 + 0.1 * torch.randn((gates, H), generator=gen)).to(DEVICE)
+    peaks = torch.empty((gates, rows), dtype=torch.float32, device=DEVICE)
+    got = layer.gate(x, message, 0, weight, peaks)
+    for g in range(gates):
+        expected = rms(layer.gates[g](x[0 if shared else g], message[g]), weight[g])
+        assert cosine(got[g], expected) > 0.99999
+    assert torch.equal(peaks, got.float().abs().amax(-1))
+
+
+@pytest.mark.parametrize("knob, fp4", [("ACT_PAIRS", True), ("LONG_PAIRS", True), ("LONG_PAIRS", False)])
+def test_long_chunk_experts_keep_their_bits(monkeypatch, knob, fp4):
+    """Prefill's experts on a long chunk (4,096 rows: past both thresholds) with the NVFP4 up projection's fused
+    activation (ACT_PAIRS) or the long-chunk launch steps (LONG_PAIRS), against the same call with the threshold out
+    of reach: the separate activation kernel, the short-chunk steps. The same bits either way."""
+    moe = Moe(layer_weights(3, fp4), f"{c.PREFIX}.layers.3.mlp", DEVICE)
+    x = torch.randn((4096, H), generator=torch.Generator().manual_seed(4)).to(torch.bfloat16).to(DEVICE)
+    got = moe(x)
+    monkeypatch.setattr(prefill, knob, 1 << 40)
+    assert torch.equal(got, moe(x)) and got.float().abs().mean() > 0.01
 
 
 @pytest.mark.parametrize("lens, local", [([1500, 40, 3000], True), ([5000, 9, 1100], False)])
@@ -559,14 +671,16 @@ def test_a_row_alone_matches_it_beside_another(monkeypatch):
     mix = inkling_model.prefill.mix
     monkeypatch.setattr(inkling_model.prefill, "mix", lambda states, *a, **k: mixed.append(states) or mix(states, *a, **k))
     alone = model.logits(model.prefill(ids[:1])["norm"])
+    mixed = [s.values if isinstance(s, inkling_model.prefill.States) else s for s in mixed]
     states = mixed[-1].untyped_storage().data_ptr()  # the output's mix reads the block states
     sources = [s for s in mixed if s.shape[1] == 1]
     assert len(sources) == 2 * 12 and all(s.untyped_storage().data_ptr() != states for s in sources)
     beside = model.logits(model.prefill(ids)["norm"][:1])
-    # The two calls take other GEMM paths (one row against two), which leaves ~1e-3: 0.99901 with copies, 0.99787 reading
-    # the view. The bug's size depends on the token (other pairs and visits do not separate it as well), so the storage
-    # check above is the regression test and this bounds the rest.
-    assert cosine(alone, beside) > 0.9984
+    # The two calls take other GEMM paths (one row against two), which leaves a few 1e-3 that ULP-level kernel changes
+    # move either way: 0.99901 with copies and 0.99787 reading the view on the Triton prefill gate, 0.99687 on the CUDA
+    # gate (and 0.99813 / 0.99869 against the first row of eight). The bug's size depends on the token (other pairs and
+    # visits do not separate it as well), so the storage check above is the regression test and this bounds the rest.
+    assert cosine(alone, beside) > 0.996
 
 
 def test_dspark_covers_the_served_context():

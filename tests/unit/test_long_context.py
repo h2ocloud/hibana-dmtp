@@ -56,6 +56,8 @@ def test_after_plan_parts():
     assert parts64["workspaces"] == 512 * 2**20 and parts128["workspaces"] == 896 * 2**20  # FlashInfer's, as allocated
     assert parts128["graphs"] > parts64["graphs"] >= ledger_mod.graph_bytes(4) >= GIB // 2
     assert parts64["first_use"] == parts128["first_use"] and parts64["activations"] == parts128["activations"]
+    from hibana.target import INKLING
+    assert ledger_mod.after_plan_bytes(4, INKLING)["activations"] == INKLING.activation_bytes > parts64["activations"]  # 8K solo chunks
 
 
 def test_admission_holds_at_half_the_floor(monkeypatch):

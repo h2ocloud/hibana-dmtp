@@ -88,7 +88,7 @@ class Executor:
             # and what this executor allocates after the pools: workspaces, CUDA graphs, first-use allocations, activations
             # and the image encoder's side-stream blocks, which the forwards' stream does not reuse
             encode = self.vision.workspace_bytes if self.vision is not None else 0
-            return future + sum(after_plan_bytes(max_batch).values()) + encode, extra_page
+            return future + sum(after_plan_bytes(max_batch, self.target).values()) + encode, extra_page
 
         # the state slots an SSD restore can lock beyond the running requests' (the startup slot floor counts them)
         restore_slots = 0
@@ -175,7 +175,7 @@ class Executor:
         self.use_graphs = False
         self.spec = None
         if log:
-            after = after_plan_bytes(max_batch)
+            after = after_plan_bytes(max_batch, self.target)
             log("  counted after the pools: " + ", ".join(f"{k.replace('_', ' ')} {v / 2**30:.2f}" for k, v in after.items())
                 + f" GiB; floor {self.ledger.floor_bytes / 2**30:.0f} GiB")
             log(f"  pools: {num_pages} KV pages ({self.kv_pool.bytes / 2**30:.2f} GiB), {num_slots} state slots ({num_slots * self.state_pool.bytes_per_slot / 2**30:.2f} GiB, {self.ssm_format.describe()} recurrent state)")
@@ -216,7 +216,7 @@ class Executor:
                                  cache_slots=self.state_pool.num_slots, target=self.target)
         if proposer == "dspark":  # the KV pool already holds its context rows (`register_pages` at load)
             per_page = 0
-        after = after_plan_bytes(self.max_batch)
+        after = after_plan_bytes(self.max_batch, self.target)
         check_load_headroom(fixed + per_page * self.kv_pool.num_pages + after["graphs"] + after["first_use"] + after["activations"])
         context = ProposerContext(self.device, self.max_batch, self.max_context)
         from hibana.proposers.factory import create

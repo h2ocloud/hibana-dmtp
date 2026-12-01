@@ -905,7 +905,7 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
         "state_slots": ex.state_pool.num_slots,
         "ledger_gib": {k: round(v / 2**30, 2) for k, v in ex.ledger.entries.items()},
         "memory_gib": _memory_gib(),
-        "after_plan_gib": {k: round(v / 2**30, 2) for k, v in after_plan_bytes(ex.max_batch).items()},
+        "after_plan_gib": {k: round(v / 2**30, 2) for k, v in after_plan_bytes(ex.max_batch, ex.target).items()},
         "speculative": {"algorithm": ex.spec.proposer.requirements.name, "num_draft_tokens": spec,
                         "depths_by_batch": ex.spec.depth_policy.depths,
                         "adaptive_step_cost": getattr(ex.spec.depth_policy, "step_cost", None),  # None: fixed depth

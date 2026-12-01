@@ -112,8 +112,8 @@ class Moe:
         # pairs sorted by expert on the GPU (no host sync): each expert multiplies one run of rows, one launch a projection
         plan = prefill.place(ids, c.NUM_EXPERTS, repeats=shared)
         if nvfp4:
-            hidden = prefill.grouped_mm4(*prefill.quantize_nvfp4(x), plan, True, *self.packed[:3])
-            down = prefill.grouped_mm4(*prefill.swiglu_quantize(hidden, True, c.GATE_SOFTCAP, c.UP_SOFTCAP), plan, False, *self.packed[3:])
+            act = prefill.grouped_mm4(*prefill.quantize_nvfp4(x), plan, True, *self.packed[:3], act=(c.GATE_SOFTCAP, c.UP_SOFTCAP))
+            down = prefill.grouped_mm4(*act, plan, False, *self.packed[3:])
         else:
             hidden = prefill.grouped_mm8(*prefill.quantize_mxfp8(x), plan, True, *self.packed[:3])
             down = prefill.grouped_mm8(*prefill.swiglu_quantize(hidden, False, c.GATE_SOFTCAP, c.UP_SOFTCAP), plan, False, *self.packed[3:])
