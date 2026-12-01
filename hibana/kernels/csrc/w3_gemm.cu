@@ -630,10 +630,9 @@ void launch(torch::Tensor y, torch::Tensor ws, torch::Tensor counters, torch::Te
 //            caller passes the stable sort. Blocks 1..M: x -> E4M3 per (row, 32-group), as `quant_groups`.
 //   fc1      grid (fc1 rows / 128, min(pairs, 512)): one block per 128 rows of one selected expert (blocks past the
 //            distinct count exit). The W3 GEMM's streaming loop with the expert's rows gathered as the A operand,
-//            in passes of at most 64 rows (the weights stream once per pass; wide calls: one block per pass of at
-//            most kWide rows). Epilogue: h = bf16(silu(bf16 gate)
-//            * bf16 up) for the block's 64 intermediate columns (non-gated: bf16(relu(bf16 up)^2), 128 columns), then
-//            E4M3 per (pair, 32-group) into hq / hs.
+//            in passes of at most 64 rows (the weights stream once per pass; wide calls: one block per pass).
+//            Epilogue: h = bf16(silu(bf16 gate) * bf16 up) for the block's 64 intermediate columns (non-gated:
+//            bf16(relu(bf16 up)^2), 128 columns), then E4M3 per (pair, 32-group) into hq / hs.
 //   fc2      grid (H / 128, min(pairs, 512)): the same loop over each pair's quantized h; FP32 y per pair (BF16 when
 //            the caller asks for its pairs in BF16: half the traffic of the widest tensor of a prefill call).
 //   combine  out[r] = bf16(sum_k w[r, k] * y[r, k]) in selection order.
@@ -670,14 +669,10 @@ struct NemotronShape {
   static constexpr bool SOFTCAP = false;
   static constexpr int N1 = I;
 };
-// Wide calls (`gemm_pass_kernel`) run passes of up to kWide pairs: one expansion of an expert's codes then feeds up to
-// seven row tiles, and an expert with 65-112 pairs (about 80 in a 4,096-row call) takes one pass instead of two. The
-// same bits as kPass passes. 112 against 96 and 128 on real experts: 128 spills too many registers.
-constexpr int kWide = 112;
 // plan words: D, the expert of each slot, the slot starts (D + 1 of them)
 constexpr int kPlanExp = 1, kPlanStart = kPlanExp + kE, kPlanWords = kPlanStart + kE + 1;
 // Wide calls (`Params::work`): plan word kPlanWords holds W, and work[2 w], work[2 w + 1] the distinct slot and the
-// first pair of the w-th pass (kWide pairs at most), the passes of a slot adjacent and the slots in ascending order.
+// first pair of the w-th pass (kPass pairs at most), the passes of a slot adjacent and the slots in ascending order.
 constexpr int kPlanWork = kPlanWords;
 
 __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
@@ -762,12 +757,12 @@ __global__ void __launch_bounds__(512) prep_kernel(const Params p) {
       p.plan[kPlanStart + base] = total;
       start[base] = total;
     }
-    if (p.work) {  // one entry per pass of kWide pairs, slot by slot
+    if (p.work) {  // one entry per pass of kPass pairs, slot by slot
       __syncwarp();
       int written = 0;
       for (int c = 0; c * 32 < base; ++c) {
         const int d = c * 32 + lane;
-        const int passes = d < base ? (start[d + 1] - start[d] + kWide - 1) / kWide : 0;
+        const int passes = d < base ? (start[d + 1] - start[d] + kPass - 1) / kPass : 0;
         int inclusive = passes;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
@@ -777,7 +772,7 @@ __global__ void __launch_bounds__(512) prep_kernel(const Params p) {
         for (int q = 0; q < passes; ++q) {
           const int w = written + inclusive - passes + q;
           p.work[2 * w] = d;
-          p.work[2 * w + 1] = q * kWide;
+          p.work[2 * w + 1] = q * kPass;
         }
         written += __shfl_sync(0xffffffffu, inclusive, 31);
       }
@@ -838,6 +833,12 @@ struct alignas(16) Staged {
   uint8_t a[2][R][kAStride];
   float s[2][R][4];
 };
+// Wide passes stage each warp's weights (codes, then group scales) the same way. Held in registers a chunk ahead they
+// spilled at 112-row passes; this way 64-row passes need none (Inkling, 8,192 rows, one layer: 15.8 -> 13.0 ms against
+// 112-row passes; 64 rows beat 48, 80 and 96).
+struct alignas(16) WStage {
+  uint4 w[2][kWarps][kPlaneWords + kScaleWords];
+};
 
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(static_cast<uint32_t>(__cvta_generic_to_shared(dst))), "l"(src) : "memory");
@@ -853,34 +854,6 @@ template <int MT, int C>
 __device__ __forceinline__ void group_staged(float (&acc)[MT][4][4], const uint32_t* __restrict__ wd, const uint8_t* __restrict__ sb,
                                              const uint8_t (*a)[kAStride], const float (*sc)[4], int lane, uint32_t lut_lo, uint32_t lut_hi) {
   const int g = lane >> 2;
-  if constexpr (MT > 4) {  // the weight fragments first, then one row tile at a time: fewer live registers, the same bits
-    uint32_t b[4][2];
-    float s0[4], s1[4];
-#pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-      const uint32_t p0 = wd[3 * nt], p1 = wd[3 * nt + 1], p2 = wd[3 * nt + 2];
-      b[nt][0] = expand<2 * C>(p0, p1, p2, lut_lo, lut_hi);
-      b[nt][1] = expand<2 * C + 1>(p0, p1, p2, lut_lo, lut_hi);
-      s0[nt] = e4m3_to_float(sb[(nt * 4 + C) * 2]);
-      s1[nt] = e4m3_to_float(sb[(nt * 4 + C) * 2 + 1]);
-    }
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt) {
-      uint32_t af[4];
-      ldmatrix_x4(af, &a[mt * 16 + (lane & 7) + 8 * ((lane >> 3) & 1)][C * 32 + 16 * (lane >> 4)]);
-      const float xa = sc[mt * 16 + g][C], xb = sc[mt * 16 + g + 8][C];
-#pragma unroll
-      for (int nt = 0; nt < 4; ++nt) {
-        float d[4];
-        mma_e4m3(d, af, b[nt][0], b[nt][1]);
-        acc[mt][nt][0] = fmaf(d[0], s0[nt] * xa, acc[mt][nt][0]);
-        acc[mt][nt][1] = fmaf(d[1], s1[nt] * xa, acc[mt][nt][1]);
-        acc[mt][nt][2] = fmaf(d[2], s0[nt] * xb, acc[mt][nt][2]);
-        acc[mt][nt][3] = fmaf(d[3], s1[nt] * xb, acc[mt][nt][3]);
-      }
-    }
-    return;
-  }
   uint32_t af[MT][4];
   float xa[MT], xb[MT];
 #pragma unroll
@@ -910,10 +883,11 @@ __device__ __forceinline__ void group_staged(float (&acc)[MT][4][4], const uint3
 
 // One pass: 128 weight rows (this block's) of expert e against `rows` <= 16 MT of its pairs, list[0 .. rows).
 // STAGED: the activations come through shared memory (`Staged`, wide calls), else per-lane loads (decode).
-// R: the rows `st` holds (kPass, or kWide in wide calls); hsm may share its memory, which the epilogue writes only
-// after every warp is done with the staged activations.
-template <class S, bool FC1, int MT, bool STAGED, int R = kPass>
-__device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], Staged<R>* st, int e, const int* __restrict__ list, int rows) {
+// R: the rows `st` holds; hsm may share its memory, which the epilogue writes only after every warp is done with the
+// staged activations. WIDE: the weights come through `ws` too.
+template <class S, bool FC1, int MT, bool STAGED, int R = kPass, bool WIDE = false>
+__device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], Staged<R>* st, int e, const int* __restrict__ list, int rows,
+                                     WStage* ws = nullptr) {
   constexpr int kH = S::H, kI = S::I;
   constexpr int N = FC1 ? S::N1 : kH, K = FC1 ? kH : kI, KC = K / kChunk, XT = STAGED ? 1 : MT;
   const uint32_t lut_lo = FC1 ? p.lut_lo : p.lut2_lo, lut_hi = FC1 ? p.lut_hi : p.lut2_hi;
@@ -992,27 +966,36 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
     sd[0] = __ldcs(sp + static_cast<size_t>(c) * kScaleWords);
     sd[1] = __ldcs(sp + static_cast<size_t>(c) * kScaleWords + 1);
   };
-  if constexpr (STAGED && MT > 4) {
-    // Wide passes: a chunk's weights one chunk ahead in registers (a chunk takes twice as long as at four tiles, so
-    // one ahead covers about the latency two did, in fewer registers); the activations as below.
-    load(0, w[0], s[0]);
-    stage(0, 0);
-    stage(1, 1);
+  if constexpr (WIDE) {
+    const uint4* wsrc = (FC1 ? p.planes13 : p.planes2) + block * KC * kPlaneWords;
+    const uint4* ssrc = (FC1 ? p.scales13 : p.scales2) + block * KC * kScaleWords;
+    auto stage_all = [&](int c, int b) {  // chunk c's weights (each warp its own) and activations: one commit group
+      if (c < KC) {
+        uint4* dst = ws->w[b][warp];
+        const uint4* q = wsrc + static_cast<size_t>(c) * kPlaneWords;
+#pragma unroll
+        for (int i = 0; i < 3; ++i) cp_async16(dst + lane + 32 * i, q + lane + 32 * i);
+        if (lane < kScaleWords) cp_async16(dst + kPlaneWords + lane, ssrc + static_cast<size_t>(c) * kScaleWords + lane);
+      }
+      stage(c, b);
+    };
+    stage_all(0, 0);
+    stage_all(1, 1);
     for (int cc = 0; cc < KC; ++cc) {
       const int slot = cc & 1;
-      uint4 wl[3] = {w[0][0], w[0][1], w[0][2]};
-      const uint4 sl[2] = {s[0][0], s[0][1]};
-      if (cc + 1 < KC) load(cc + 1, w[0], s[0]);
-      const uint32_t* wd = reinterpret_cast<const uint32_t*>(wl);
-      const uint8_t* sb = reinterpret_cast<const uint8_t*>(sl);
       cp_async_wait1();
       __syncthreads();
+      const uint4* src = ws->w[slot][warp];
+      const uint4 wl[3] = {src[lane], src[lane + 32], src[lane + 64]};
+      const uint4 sl[2] = {src[kPlaneWords + 2 * t], src[kPlaneWords + 2 * t + 1]};
+      const uint32_t* wd = reinterpret_cast<const uint32_t*>(wl);
+      const uint8_t* sb = reinterpret_cast<const uint8_t*>(sl);
       group_staged<MT, 0>(acc, wd, sb, st->a[slot], st->s[slot], lane, lut_lo, lut_hi);
       group_staged<MT, 1>(acc, wd, sb, st->a[slot], st->s[slot], lane, lut_lo, lut_hi);
       group_staged<MT, 2>(acc, wd, sb, st->a[slot], st->s[slot], lane, lut_lo, lut_hi);
       group_staged<MT, 3>(acc, wd, sb, st->a[slot], st->s[slot], lane, lut_lo, lut_hi);
       __syncthreads();
-      stage(cc + 2, slot);
+      stage_all(cc + 2, slot);
     }
   } else {
   load(0, w[0], s[0]);
@@ -1178,18 +1161,19 @@ __global__ void __launch_bounds__(kWarps * 32) gemm_kernel(const Params p) {
   }
 }
 
-// Wide calls: one pass of up to kWide pairs per block, blockIdx.y the work entry, blockIdx.x the 128-row weight block.
+// Wide calls: one pass of up to kPass pairs per block, blockIdx.y the work entry, blockIdx.x the 128-row weight block.
 // An expert's passes are adjacent in launch order and run at the same time, so its weights mostly come from L2 after
 // the first pass, where `gemm_kernel` loops over them in one block and streams the weights from DRAM once per pass.
 // Per pair the arithmetic is `gemm_kernel`'s, so the bits are the same. The epilogue's tile shares memory with
-// the staged activations (two blocks an SM, as with kPass passes). (Eight-warp blocks that run two passes on one set
+// the staged activations and weights (two blocks an SM). (Eight-warp blocks that run two passes on one set
 // of weight loads give the same bits too, but one block per SM loses more to latency than it saves.)
 template <class S, bool FC1, int MT>
-__device__ __forceinline__ void wide_pass(const Params& p, float (*hsm)[kPass + 1], Staged<kWide>* st, int e, const int* list, int rows) {
-  if constexpr (MT * 16 < kWide) {
-    if (rows > MT * 16) return wide_pass<S, FC1, MT + 1>(p, hsm, st, e, list, rows);
+__device__ __forceinline__ void wide_pass(const Params& p, float (*hsm)[kPass + 1], Staged<kPass>* st, WStage* ws, int e, const int* list,
+                                          int rows) {
+  if constexpr (MT * 16 < kPass) {
+    if (rows > MT * 16) return wide_pass<S, FC1, MT + 1>(p, hsm, st, ws, e, list, rows);
   }
-  pass<S, FC1, MT, true, kWide>(p, hsm, st, e, list, rows);
+  pass<S, FC1, MT, true, kPass, true>(p, hsm, st, e, list, rows, ws);
 }
 
 template <class S, bool FC1>
@@ -1198,14 +1182,16 @@ __global__ void __launch_bounds__(kWarps * 32) gemm_pass_kernel(const Params p) 
   if (w >= __ldg(p.plan + kPlanWork)) return;
   const int d = __ldg(p.work + 2 * w), base = __ldg(p.work + 2 * w + 1);
   const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), n = __ldg(p.plan + kPlanStart + d + 1) - s0;
-  const int rows = min(kWide, n - base);
+  const int rows = min(kPass, n - base);
   const int* list = p.order + s0 + base;
   __shared__ union Smem {
-    Staged<kWide> st;
-    float hsm[FC1 && S::GATED ? kWide : 1][kPass + 1];
+    struct {
+      Staged<kPass> st;
+      WStage ws;
+    } loop;
+    float hsm[FC1 && S::GATED ? kPass : 1][kPass + 1];
   } sm;
-  Staged<kWide>* st = &sm.st;
-  wide_pass<S, FC1, 1>(p, sm.hsm, st, e, list, rows);
+  wide_pass<S, FC1, 1>(p, sm.hsm, &sm.loop.st, &sm.loop.ws, e, list, rows);
 }
 
 template <class S>
@@ -1251,7 +1237,7 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
   auto plan = torch::empty({kPlanWords + 1}, i32);
   const int slots = std::min<int64_t>(P, E);
   const bool wide = M >= wide_rows;
-  const int work_cap = slots + (P + kWide - 1) / kWide;  // sum over slots of ceil(n / kWide) <= slots + P / kWide
+  const int work_cap = slots + (P + kPass - 1) / kPass;  // sum over slots of ceil(n / kPass) <= slots + P / kPass
   auto work = wide ? torch::empty({2 * work_cap}, i32) : torch::Tensor();
   auto sorted = sort ? torch::empty({P}, i32) : order;
   auto xq = torch::empty({M, kH}, u8);
@@ -1377,7 +1363,7 @@ std::vector<torch::Tensor> quant_groups(torch::Tensor x) {
 // rank's range under expert parallelism): pairs routed elsewhere are skipped, and the result is this rank's partial
 // sum. With `pairs` 1, the FP32 output of every (row, k) pair [M * k, H] instead, unsummed (rows of pairs routed
 // elsewhere are not written); with `pairs` 2 the same in BF16; with `pairs` 3 the sum, of the pairs rounded to BF16 (half the
-// traffic of FP32 pairs in prefill-sized calls). `wide_rows`: from this many rows each pass of up to kWide pairs gets its own block (`gemm_pass_kernel`; the same bits).
+// traffic of FP32 pairs in prefill-sized calls). `wide_rows`: from this many rows each pass of up to kPass pairs gets its own block (`gemm_pass_kernel`; the same bits).
 // `order`: when there are more than 640 pairs, this rank's pairs stably sorted by expert first (int32 [M * k],
 // the others after them), else empty (the prep kernel sorts them). An id outside e_lo .. e_lo + E - 1 (another rank's
 // expert, or e_lo + E and above: none) adds no pair, whatever its weight.
