@@ -110,3 +110,15 @@ def test_what_nf12_cannot_hold_is_refused():
     sub.view(torch.int16)[0, 0] = 0x0001  # a subnormal: no exponent to move
     with pytest.raises(ValueError):
         nf12.pack(sub)
+
+
+def test_the_kernels_segments_and_the_fallback():
+    w = _weights(40, 256)
+    assert nf12.checked(w).bounds == (40, 40)
+    assert nf12.checked(w, (16, 24)).bounds == (16, 40)
+    assert nf12.checked(w, (16, 8, 16)).bounds == (16, 24)
+    sub = w.clone()
+    sub.view(torch.int16)[0, 0] = 0x0001  # NF12 cannot hold it: no copy, the BF16 matrix serves its calls
+    with pytest.warns(UserWarning):
+        assert nf12.copy(sub) is None
+    assert nf12.copy(w) is not None

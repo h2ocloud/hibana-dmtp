@@ -25,7 +25,6 @@ from hibana.engine.context import ForwardContext, scratch_prefill_context
 from hibana.engine.contracts import ForwardResult
 from hibana.kernels import inkling as kernels
 from hibana.kernels import inkling_prefill as prefill
-from hibana.kernels import nf12
 from hibana.model.inkling import config as c
 from hibana.model.inkling.attention import Attention, Layout, Sequence, padded_linear, project, rms, static_conv, stream_rows
 from hibana.model.inkling.moe import Moe
@@ -277,16 +276,15 @@ class Inkling:
         self.message_queries = torch.cat([q_mlp[:, :1], k_v, q_mlp[:, 1:]], dim=1).contiguous()
         self.output_query = get("attn_res.output_query").float().view(1, c.HIDDEN_SIZE).contiguous()
         self.final_norm = get("norm.weight").float().contiguous()
-        self.lm_head = padded_linear(get("unembed.weight")[:target.vocab_size], "bf16" if self.precision == "nf12" else self.precision)
-        # packing's scratch stays in PyTorch's cache, which later allocations reuse: released here, the pools grew by
-        # it and the drafter's load check failed on a busy host
-        self.lm_head12 = nf12.checked(self.lm_head.weight) if self.precision == "nf12" else None
+        self.lm_head = padded_linear(get("unembed.weight")[:target.vocab_size], self.precision)
+        # No empty_cache after nf12's packing: released, its scratch grew the pools and the drafter's load check then
+        # failed on a busy host (the pool plan's margin, not the format)
         w.close()
         if self.device.type == "cuda":
             torch.cuda.synchronize()
         # Bytes one decode token streams: every visit's attention weights and routed experts, and the head.
         visit_bytes = {i: layer.attn.bytes + layer.moe.expert_bytes * c.EXPERTS_PER_TOKEN // c.NUM_EXPERTS for i, layer in enumerate(self.layers)}
-        self.stream_bytes = sum(visit_bytes[i] for i, _ in c.VISITS) + (self.lm_head12 or self.lm_head).bytes
+        self.stream_bytes = sum(visit_bytes[i] for i, _ in c.VISITS) + self.lm_head.bytes
         self._extras = InklingExtras()
         # The bundled DSpark drafter, when the server speculates with it (HIBANA_PROPOSER=dspark): its context K/V are
         # rows of the KV pool's pages (`register_pages`), so it loads with the model.
@@ -405,9 +403,9 @@ class Inkling:
 
     @torch.inference_mode()
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        return prefill.softcap(project(self.lm_head, hidden, self.lm_head12), self.target.vocab_size, c.LOGIT_SOFTCAP)
+        return prefill.softcap(project(self.lm_head, hidden), self.target.vocab_size, c.LOGIT_SOFTCAP)
 
     @torch.inference_mode()
     def head_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         """The head's FP32 logits before the softcap: what a DFlash2 selector scores, softcapping after its correction."""
-        return project(self.lm_head, hidden, self.lm_head12)[:, :self.target.vocab_size].float()
+        return project(self.lm_head, hidden)[:, :self.target.vocab_size].float()

@@ -86,19 +86,25 @@ def route_logits(x: torch.Tensor, router: torch.Tensor) -> torch.Tensor:
     return _module().route_logits(x, router)
 
 
+def _operands(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None, second: int | None,
+              scales: torch.Tensor | None) -> tuple:
+    """`gemv`'s and `qkv`'s matrix arguments for the extension: (w, first, second, scales, escapes), empty for none."""
+    if isinstance(weight, Nf12):
+        if (first, second, scales) != (None, None, None):
+            raise ValueError("an NF12 copy carries its own segments and scales")
+        return (weight.packed, *weight.bounds, weight.scales, weight.escapes)
+    n = weight.shape[0]
+    return (weight, n if first is None else first, n if second is None else second,
+            x.new_empty(0, dtype=torch.float32) if scales is None else scales, x.new_empty(0, dtype=torch.int16))
+
+
 def gemv(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None = None, second: int | None = None,
          scales: torch.Tensor | None = None) -> torch.Tensor:
     """x [M, K] BF16 (M <= GEMV_ROWS) and a matrix [N, K] -> x @ weight.T, BF16 [M, N], accumulated in FP32. The matrix
     may be up to three stacked ones, from rows `first` and `second`, each BF16 or E4M3 with its FP32 scale in
     `scales`; with x [S, M, K] the second reads x[1] and the third x[2]. Or `weight` is a BF16 matrix's 12-bit copy
     (`nf12.Nf12`, its stacked parts the segments): the BF16 matrix's result bit for bit, from three quarters of the bytes."""
-    if isinstance(weight, Nf12):
-        n, bounds = weight.out_features, (*weight.parts[:-1], 0, 0)
-        first, second = (bounds[0] if len(weight.parts) > 1 else n), (bounds[0] + bounds[1] if len(weight.parts) > 2 else n)
-        return _module().gemv(x, weight.packed, first, second, weight.scales, weight.escapes)
-    n = weight.shape[0]
-    return _module().gemv(x, weight, n if first is None else first, n if second is None else second,
-                          x.new_empty(0, dtype=torch.float32) if scales is None else scales, x.new_empty(0, dtype=torch.int16))
+    return _module().gemv(x, *_operands(x, weight, first, second, scales))
 
 
 def qkv(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None = None, second: int | None = None,
@@ -107,14 +113,7 @@ def qkv(x: torch.Tensor, weight: torch.Tensor | Nf12, first: int | None = None, 
     one to three stacked matrices [N, K] (K a multiple of 256; rows from `first` and `second`), BF16 or E4M3 with
     their `scales`, or a BF16 matrix's 12-bit copy (its parts the segments; the matrix's bits) -> BF16 [M, N]. Its
     sums differ from `gemv`'s and cuBLAS's in FP32's order."""
-    if isinstance(weight, Nf12):
-        n = weight.out_features
-        first = weight.parts[0] if len(weight.parts) > 1 else n
-        second = first + weight.parts[1] if len(weight.parts) > 2 else n
-        return _module().qkv(x, weight.packed, first, second, weight.scales, weight.escapes)
-    n = weight.shape[0]
-    return _module().qkv(x, weight, n if first is None else first, n if second is None else second,
-                         x.new_empty(0, dtype=torch.float32) if scales is None else scales, x.new_empty(0, dtype=torch.int16))
+    return _module().qkv(x, *_operands(x, weight, first, second, scales))
 
 
 def combine(down: torch.Tensor, where: torch.Tensor | None, weights: torch.Tensor) -> torch.Tensor:
