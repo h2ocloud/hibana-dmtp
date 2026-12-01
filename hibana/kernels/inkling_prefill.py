@@ -325,6 +325,15 @@ def _tile(Tiles, Starts, Token, BM: tl.constexpr, GATHER: tl.constexpr, ACROSS: 
 # up projections of up to this many pairs (decode, verification) run output tiles fastest: real 128-row verify calls
 # 1.527 -> 1.492 ms (NVFP4), 64 rows 1.279 -> 1.253; down projections always do
 ACROSS_PAIRS = 1024
+# long solo prefill chunks (from 4,096 tokens, 8 experts a token) take narrower K steps on 4 warps; the same products
+# bit for bit (11-30 sweeps on real routing, e108, 4 visits summed, 4,096 / 8,192 tokens): NVFP4 up 11.98 -> 10.98 /
+# 20.46 -> 17.17 ms, NVFP4 down 8.73 -> 7.81 / 13.92 -> 11.43, MXFP8 down 11.94 -> 11.27 / 18.36 -> 17.07; MXFP8 up
+# only from 8,192 (37.81 -> 29.87; 19.89 -> 20.53 at 4,096). At 2,048 tokens and below the shipped launches stay ahead.
+LONG_PAIRS = 4096 * 8
+# from 2,048 tokens a chunk the NVFP4 up projection writes the experts' activation instead of the [P, 2 I] gate and up
+# products (`grouped_mm4(act=...)`, on the long launch): with the quantize after it, 4 visits of 8,192 / 2,048 tokens
+# 23.26 -> 22.27 / 10.34 -> 9.63 ms, bit-identical; at 512 tokens even, below it the separate activation kernel wins
+ACT_PAIRS = 2048 * 8
 
 
 @triton.jit
@@ -358,17 +367,19 @@ def grouped_mm8(values: torch.Tensor, scales: torch.Tensor, plan: Plan, gather: 
     if pairs:
         # 128 x 128 tiles, 256 columns a step (512 does not fit the shared memory): 6.1 ms a projection against 7.9
         # with 64 outputs a tile and 8.2 with both sides decoded into BF16 operands
-        across = not gather or pairs <= ACROSS_PAIRS
+        long = pairs >= (2 * LONG_PAIRS if gather else LONG_PAIRS)
+        across = not gather or pairs <= ACROSS_PAIRS or long
         grid = (triton.cdiv(n, 128), plan.tiles.shape[0]) if across else (plan.tiles.shape[0], triton.cdiv(n, 128))
         _grouped_mm8[grid](
             values, scales, weight, scale, factor, plan.tiles, plan.starts, plan.token, out, N=n, K=k, GATHER=gather, ACROSS=across, BM=TILE_ROWS, BN=128,
-            BK=256, num_warps=8, num_stages=2)
+            BK=128 if long else 256, num_warps=4 if long else 8, num_stages=2)
     return out
 
 
 @triton.jit
-def _grouped_mm4(A, AS, Unit, W, WS, Factor, Tiles, Starts, Token, Y, N: tl.constexpr, K: tl.constexpr, GATHER: tl.constexpr,
-                 ACROSS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+def _grouped_mm4(A, AS, Unit, W, WS, Factor, Tiles, Starts, Token, Y, Amax, N: tl.constexpr, K: tl.constexpr, GATHER: tl.constexpr,
+                 ACROSS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, ACT: tl.constexpr = False,
+                 GATE_CAP: tl.constexpr = 0.0, UP_CAP: tl.constexpr = 0.0):
     expert, rows, valid, source, column = _tile(Tiles, Starts, Token, BM, GATHER, ACROSS)
     if expert < 0:
         return
@@ -385,28 +396,50 @@ def _grouped_mm4(A, AS, Unit, W, WS, Factor, Tiles, Starts, Token, Y, N: tl.cons
         acc = tl.dot_scaled(a, a_scale, "e2m1", w, w_scale, "e2m1", acc)
     acc *= tl.load(Factor + expert)
     acc *= tl.load(Unit + source, valid, other=0.0)[:, None]
-    tl.store(Y + rows[:, None] * N + out[None, :], acc.to(tl.bfloat16), valid[:, None] & (out[None, :] < N))
+    if ACT:  # the experts' activation of the BF16 (gate, up) pairs, as `_swiglu` takes them, and each row's largest |value|
+        g, u = tl.split(tl.reshape(acc.to(tl.bfloat16).to(tl.float32), (BM, BN // 2, 2)))
+        gate = tl.div_rn(libdevice.tanh(tl.div_rn(g, GATE_CAP)) * GATE_CAP, 1.0 + libdevice.exp(-g))
+        act = (gate * (libdevice.tanh(tl.div_rn(u, UP_CAP)) * UP_CAP)).to(tl.bfloat16)
+        half = column * (BN // 2) + tl.arange(0, BN // 2)
+        tl.store(Y + rows[:, None] * (N // 2) + half[None, :], act, valid[:, None] & (half[None, :] < N // 2))
+        tl.atomic_max(Amax + rows, tl.max(tl.abs(act.to(tl.float32)), 1), mask=valid)
+    else:
+        tl.store(Y + rows[:, None] * N + out[None, :], acc.to(tl.bfloat16), valid[:, None] & (out[None, :] < N))
 
 
 def grouped_mm4(codes: torch.Tensor, scales: torch.Tensor, unit: torch.Tensor, plan: Plan, gather: bool,
-                weight: torch.Tensor, scale: torch.Tensor, factor: torch.Tensor) -> torch.Tensor:
+                weight: torch.Tensor, scale: torch.Tensor, factor: torch.Tensor, act: tuple[float, float] | None = None):
     """Every NVFP4 expert's projection of its rows in one launch, over the sorted rows of `plan`: the input rows are
     `quantize_nvfp4`'s, one a token read through plan.token (`gather`) or already one a sorted row. weight
     [E, N, K / 2] uint8 with E4M3 block scales [E, N, K / 16] as bytes, factor [E] FP32, as the checkpoint stores
     them. Both sides stay packed and multiply on the tensor cores' block-scaled product.
-    -> BF16 [P, N] = unit x factor_e x (codes x scales) @ W_e^T."""
+    -> BF16 [P, N] = unit x factor_e x (codes x scales) @ W_e^T. With `act` = (gate cap, up cap) (an up projection,
+    gate and up alternating): the experts' activation of those pairs quantized for the down projection, as
+    `swiglu_quantize` returns it, without the [P, N] product leaving the kernel (each row's largest |activation|
+    gathers by atomic maximum, which no order changes)."""
     n = weight.shape[1]
     k = weight.shape[2] * 2
     pairs = plan.token.shape[0]
-    out = torch.empty((pairs, n), dtype=torch.bfloat16, device=codes.device)
+    if act and pairs < ACT_PAIRS:
+        return swiglu_quantize(grouped_mm4(codes, scales, unit, plan, gather, weight, scale, factor), True, *act)
+    out = torch.empty((pairs, n // 2 if act else n), dtype=torch.bfloat16, device=codes.device)
+    amax = torch.zeros(pairs, dtype=torch.float32, device=codes.device) if act else out  # (unused without act)
     if pairs:
         # 128 x 128 tiles: 1,401 tokens take 6.0 ms a visit for the whole MoE (64-wide tiles 6.2 to 6.3)
         across = not gather or pairs <= ACROSS_PAIRS
         grid = (triton.cdiv(n, 128), plan.tiles.shape[0]) if across else (plan.tiles.shape[0], triton.cdiv(n, 128))
+        if pairs >= LONG_PAIRS or act:  # up: 64 outputs a tile, 256 columns a step; down: 128 columns a step, 3 stages
+            bn, bk, stages = (64, 256, 2) if gather else (128, 128, 3)
+            grid = (triton.cdiv(n, bn), plan.tiles.shape[0]) if across else (plan.tiles.shape[0], triton.cdiv(n, bn))
+            config = dict(BN=bn, BK=bk, num_warps=4, num_stages=stages)
+        else:
+            config = dict(BN=128, BK=512, num_warps=8, num_stages=2)
+        if act:
+            config.update(ACT=True, GATE_CAP=act[0], UP_CAP=act[1])
         _grouped_mm4[grid](
-            codes, scales, unit, weight, scale.view(torch.float8_e4m3fn), factor, plan.tiles, plan.starts, plan.token, out,
-            N=n, K=k, GATHER=gather, ACROSS=across, BM=TILE_ROWS, BN=128, BK=512, num_warps=8, num_stages=2)
-    return out
+            codes, scales, unit, weight, scale.view(torch.float8_e4m3fn), factor, plan.tiles, plan.starts, plan.token, out, amax,
+            N=n, K=k, GATHER=gather, ACROSS=across, BM=TILE_ROWS, **config)
+    return quantize_act_nvfp4(out, amax) if act else out
 
 
 @triton.jit
@@ -452,6 +485,34 @@ def _swiglu_mxfp8(Hidden, Values, Scales, count, GATE_CAP: tl.constexpr, UP_CAP:
     at = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     x = tl.reshape(_swiglu(Hidden, tl.minimum(at, count - 1), GATE_CAP, UP_CAP), (BLOCK // 32, 32))
     _mxfp8_store(x, Values, Scales, at, count, BLOCK)
+
+
+@triton.jit
+def _quantize_act_nvfp4(Act, Amax, Codes, Scales, Unit, I: tl.constexpr, MAIN: tl.constexpr, TAIL: tl.constexpr):
+    # `_swiglu_nvfp4` on an activation already in memory (BF16) with its rows' largest |value|
+    row = tl.program_id(0).to(tl.int64)
+    amax = tl.load(Amax + row)
+    encode = tl.minimum(tl.div_rn(1536.0, amax), FP32_MAX)
+    decode = tl.div_rn(1.0, encode)
+    outer = amax * (1.0 / 1536.0)
+    tl.store(Unit + row, outer)
+    main = tl.load(Act + row * I + tl.arange(0, MAIN)).to(tl.float32)
+    _swiglu_nvfp4_part(Codes, Scales, main, row, 0, encode, decode, outer, I, MAIN)
+    if TAIL:
+        tail = tl.load(Act + row * I + MAIN + tl.arange(0, TAIL)).to(tl.float32)
+        _swiglu_nvfp4_part(Codes, Scales, tail, row, MAIN, encode, decode, outer, I, TAIL)
+
+
+def quantize_act_nvfp4(act: torch.Tensor, amax: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`swiglu_quantize`'s NVFP4 output from the activation itself: act [P, I] BF16, amax [P] each row's largest |value|."""
+    p, i = act.shape
+    codes = torch.empty((p, i // 2), dtype=torch.uint8, device=act.device)
+    scales = torch.empty((p, i // 16), dtype=torch.float8_e4m3fn, device=act.device)
+    unit = torch.empty(p, dtype=torch.float32, device=act.device)
+    if p:
+        main = 1 << (i.bit_length() - 1)
+        _quantize_act_nvfp4[(p,)](act, amax, codes, scales, unit, I=i, MAIN=main, TAIL=i - main, num_warps=4, enable_fp_fusion=False)
+    return codes, scales, unit
 
 
 def swiglu_quantize(hidden: torch.Tensor, nvfp4: bool, gate_cap: float, up_cap: float) -> tuple[torch.Tensor, ...]:
