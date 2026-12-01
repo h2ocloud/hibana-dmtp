@@ -115,14 +115,6 @@ cuBLAS's. A call's rows that route to one expert each multiply it, the later one
 cache: with real verification routing (four rows of a request read about 19 distinct experts a visit) a call costs
 about its distinct experts' bytes, and grouping the rows by expert pays only from about 28 rows.
 
-`HIBANA_INKLING_TRUNK=nf12` keeps the BF16 trunk and adds a lossless 12-bit copy of each projection and of the head
-(`kernels/nf12.py`: NyoomFloat12, Liberman et al.), which `gemv` and `qkv` read instead: one power-of-two scale a matrix
-puts almost every exponent in a window of 16, whose upper four bits are then constant and not stored, and a group of
-eight values with one outside the window is kept as it was in a side buffer. The kernels rebuild the BF16 values in
-registers, so the outputs are the BF16 trunk's bit for bit, from three quarters of the bytes and in about three
-quarters of the time; a copy that does not decode to its matrix refuses to load. Calls past `QKV_ROWS` rows and prefill
-read the BF16 matrices, which stay resident beside the copies.
-
 The attention projections and the vocabulary head are the checkpoint's BF16 in `exact`. `HIBANA_INKLING_TRUNK=fp8`
 (and `w3`, which `fast` and `throughput` set, for prefill and the head) quantizes them at load (`TrunkLinear`, one scale a matrix): a decode token then
 streams 3.6 GB of weights instead of 5.4. Calls of up to four rows multiply the E4M3 matrices with the BF16
@@ -132,6 +124,15 @@ On GSM8K (200 items, four at a time) `fast` scores 95.5% and `exact` 96.0%; quan
 instead scored 94.0% (paired against BF16 activations: 3 items better, 6 worse, not significant). The lossy-change
 gate judges it (`tools/lossy_gate.py --target inkling`, its first layer scored on the decode step, where the FP8 trunk
 and expert sharing act).
+
+`HIBANA_INKLING_TRUNK=nf12` keeps the BF16 trunk and adds a lossless 12-bit copy of each projection and of the head
+(`kernels/nf12.py`: NyoomFloat12, Liberman et al.), which `gemv` and `qkv` read instead: one power-of-two scale a matrix
+puts almost every exponent in a window of 16, whose upper four bits are then constant and not stored, and a group of
+eight values with one outside the window is kept as it was in a side buffer. The kernels rebuild the BF16 values in
+registers, so the outputs are the BF16 trunk's bit for bit, from three quarters of the bytes and in about three quarters
+of the time (the DSpark drafter's head call too). A copy that does not decode to its matrix refuses to load; a matrix
+NF12 cannot hold (a subnormal value) keeps its BF16 calls, with a warning. Calls past `QKV_ROWS` rows and prefill read
+the BF16 matrices, which stay resident beside the copies.
 
 The experts read their inputs quantized as the checkpoint requires of them (`hf_quant_config.json`): an NVFP4
 expert's input and activation as NVFP4 with a scale per token (of the two E4M3 block scales that put a block's

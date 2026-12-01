@@ -20,7 +20,9 @@ scale only moves exponents, and no sum here comes near FP32's range.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
+from itertools import accumulate
 
 import torch
 
@@ -45,6 +47,11 @@ class Nf12:
     @property
     def bytes(self) -> int:
         return self.packed.numel() + self.escapes.numel() * 2
+
+    @property
+    def bounds(self) -> tuple[int, int]:
+        """The kernels' `first` and `second`: the rows where the second and third stacked matrices start (N for none)."""
+        return (*accumulate(self.parts[:-1]), self.out_features, self.out_features)[:2]
 
 
 def _bits(weight: torch.Tensor) -> torch.Tensor:
@@ -168,3 +175,12 @@ def checked(weight: torch.Tensor, parts: tuple[int, ...] | None = None) -> Nf12:
     if not torch.equal(unpack(nf12).view(torch.int16), weight.view(torch.int16)):
         raise RuntimeError("the NF12 copy does not decode to its BF16 matrix")
     return nf12
+
+
+def copy(weight: torch.Tensor, parts: tuple[int, ...] | None = None) -> Nf12 | None:
+    """`checked`, or None (with a warning) for a matrix NF12 cannot hold, whose calls then read the BF16 matrix."""
+    try:
+        return checked(weight, parts)
+    except ValueError as exc:
+        warnings.warn(f"no NF12 copy of a {tuple(weight.shape)} matrix ({exc}): its decode calls read the BF16 matrix")
+        return None

@@ -358,11 +358,11 @@ def test_nf12_projections_are_the_bf16_ones(index, sets):
         one = x if sets == 3 else x[0]
         assert torch.equal(kernels.gemv(one, packed.qkv12).view(torch.int16), kernels.gemv(one, plain.qkv, nq, nq + nk).view(torch.int16))
         a = torch.randn((rows, plain.q_size), generator=gen).to(torch.bfloat16).to(DEVICE)
-        assert torch.equal(project(packed.wo, a, packed.wo12).view(torch.int16), project(plain.wo, a).view(torch.int16))
+        assert torch.equal(project(packed.wo, a).view(torch.int16), project(plain.wo, a).view(torch.int16))
         assert torch.equal(kernels.gemv(x[0], head12).view(torch.int16), kernels.gemv(x[0], head).view(torch.int16))
     for rows in (kernels.GEMV_ROWS + 1, 16, kernels.QKV_ROWS, kernels.QKV_ROWS + 1):  # the last: cuBLAS on the BF16 matrix
         wide = torch.randn((rows, plain.q_size), generator=gen).to(torch.bfloat16).to(DEVICE)
-        assert torch.equal(project(packed.wo, wide, packed.wo12).view(torch.int16), project(plain.wo, wide).view(torch.int16))
+        assert torch.equal(project(packed.wo, wide).view(torch.int16), project(plain.wo, wide).view(torch.int16))
 
 
 @pytest.mark.parametrize("index, sets, rows", [(7, 3, 8), (11, 3, 4), (11, 1, 2), (7, 1, 40), (11, 3, 96)])  # 40, 96: FP8 k and v

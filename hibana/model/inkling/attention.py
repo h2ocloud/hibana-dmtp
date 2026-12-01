@@ -55,21 +55,24 @@ def padded(weight: torch.Tensor) -> torch.Tensor:
 
 
 def padded_linear(weight: torch.Tensor, precision: str) -> TrunkLinear:
-    return TrunkLinear.from_bf16(padded(weight), precision)
+    """`precision` bf16 or fp8 (`TrunkLinear`), or nf12: the BF16 matrix with its lossless 12-bit copy, which
+    `project` reads."""
+    linear = TrunkLinear.from_bf16(padded(weight), "bf16" if precision == "nf12" else precision)
+    if precision == "nf12":
+        linear.nf12 = nf12.copy(linear.weight)
+    return linear
 
 
-def project(linear: TrunkLinear, x: torch.Tensor, packed: nf12.Nf12 | None = None) -> torch.Tensor:
+def project(linear: TrunkLinear, x: torch.Tensor) -> torch.Tensor:
     """`linear(x)` for decode-sized calls: a BF16 or FP8 matrix times up to `kernels.GEMV_ROWS` rows runs
     `kernels.gemv` (BF16 at one row: 232-245 GB/s against 160 through cuBLAS's GEMV; FP8 keeps the activations in
-    BF16, where `TrunkLinear`'s GEMV quantizes them to E4M3). `packed`: the BF16 matrix's 12-bit copy, which those
-    calls and `qkv`'s read instead (the same bits out); wider calls keep the BF16 matrix."""
+    BF16, where `TrunkLinear`'s GEMV quantizes them to E4M3). A BF16 matrix's 12-bit copy (`linear.nf12`) is what
+    those calls and `qkv`'s read, the same bits out; wider calls keep the BF16 matrix."""
+    weight = linear.weight if linear.nf12 is None else linear.nf12
     if linear.w3 is None and x.dim() == 2 and x.shape[0] <= kernels.GEMV_ROWS:
-        if packed is not None:
-            return kernels.gemv(x.contiguous(), packed)
-        return kernels.gemv(x.contiguous(), linear.weight, scales=None if linear.scale is None else linear.scale.reshape(1))
+        return kernels.gemv(x.contiguous(), weight, scales=None if linear.scale is None else linear.scale.reshape(1))
     if linear.w3 is None and linear.scale is None and x.dim() == 2 and x.shape[0] <= kernels.QKV_ROWS and linear.in_features % 256 == 0:
-        # a BF16 matrix, or its copy, past `gemv`'s rows: still at the read's cost
-        return kernels.qkv(x.contiguous(), linear.weight if packed is None else packed)
+        return kernels.qkv(x.contiguous(), weight)  # a BF16 matrix past `gemv`'s rows: still at the read's cost
     return linear(x)
 
 
@@ -230,10 +233,9 @@ class Attention:
             self.qkv_scales = torch.cat([lin.scale.reshape(1) for lin in linears])
             for lin, view in zip(linears, self.qkv.split([lin.weight.shape[0] for lin in linears])):
                 lin.weight = view
-        self.wo = padded_linear(get("wo_ud.weight"), precision)
-        # the 12-bit copies: q | k | v as the one launch's three segments, each with its own scale
-        self.qkv12 = nf12.checked(self.qkv, tuple(lin.out_features for lin in (self.query, self.wk, self.wv))) if packed else None
-        self.wo12 = nf12.checked(self.wo.weight) if packed else None
+        self.wo = padded_linear(get("wo_ud.weight"), "nf12" if packed else precision)
+        # q | k | v's 12-bit copy: the one launch's three segments, each with its own scale
+        self.qkv12 = nf12.copy(self.qkv, tuple(lin.out_features for lin in (self.query, self.wk, self.wv))) if packed else None
         self.w3 = None
         if w3 is not None:
             self._attach_w3(*w3, get, precision)
@@ -294,9 +296,8 @@ class Attention:
         if self.w3 is not None:
             side = (self.side, *(self.taps or ()))
             return sum(self.w3[k].bytes for k in ("qkvg", "o")) + sum(lin.bytes for lin in side) + self.rel_proj.numel() * 2
-        if self.qkv12 is not None:
-            return self.qkv12.bytes + self.wo12.bytes + self.rel_proj.numel() * 2
-        return sum(lin.bytes for lin in (self.query, self.wk, self.wv, self.wo)) + self.rel_proj.numel() * 2
+        qkv = self.qkv12.bytes if self.qkv12 is not None else sum(lin.bytes for lin in (self.query, self.wk, self.wv))
+        return qkv + self.wo.bytes + self.rel_proj.numel() * 2
 
     def decode(self, x: torch.Tensor, positions: torch.Tensor, layout: Layout, visit: int, kv_pool) -> torch.Tensor:
         """`forward` for decode and verification rows, on the kernels. x [S, T, H] BF16: the query, key and value
@@ -307,13 +308,9 @@ class Attention:
         w3 = self.w3 is not None and t <= W3_ROWS
         if w3:
             pq, pk, pv = self._decode_w3(x)
-        elif t <= kernels.GEMV_ROWS:
-            p = (kernels.gemv(x if sets == 3 else x[0], self.qkv12) if self.qkv12 is not None
-                 else kernels.gemv(x if sets == 3 else x[0], self.qkv, nq, nq + nk, self.qkv_scales))
-            pq, pk, pv = p[:, :nq], p[:, nq:nq + nk], p[:, nq + nk:]
-        elif t <= kernels.QKV_ROWS:  # one launch on the tensor cores: the stacked BF16 or E4M3 matrix, or the BF16 one's copy
-            p = (kernels.qkv(x if sets == 3 else x[0], self.qkv12) if self.qkv12 is not None
-                 else kernels.qkv(x if sets == 3 else x[0], self.qkv, nq, nq + nk, self.qkv_scales))
+        elif t <= kernels.QKV_ROWS:  # one launch, past `gemv`'s rows on the tensor cores: the stacked BF16 or E4M3 matrix, or the BF16 one's copy
+            stacked = (self.qkv12,) if self.qkv12 is not None else (self.qkv, nq, nq + nk, self.qkv_scales)
+            p = (kernels.gemv if t <= kernels.GEMV_ROWS else kernels.qkv)(x if sets == 3 else x[0], *stacked)
             pq, pk, pv = p[:, :nq], p[:, nq:nq + nk], p[:, nq + nk:]
         else:
             pq, pk, pv = project(self.query, x[0]), project(self.wk, x[sets // 2]), project(self.wv, x[-1])
@@ -327,7 +324,7 @@ class Attention:
         if w3:
             from hibana.kernels.w3 import w3_linear
             return w3_linear(attn.view(t, self.q_size), self.w3["o"])
-        return project(self.wo, attn.view(t, self.q_size), self.wo12)
+        return project(self.wo, attn.view(t, self.q_size))
 
     def forward(self, xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor, positions: torch.Tensor, layout: Layout,
                 visit: int, kv_pool) -> torch.Tensor:
