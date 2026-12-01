@@ -695,15 +695,18 @@ def conv(rows: torch.Tensor, prev: torch.Tensor, taps: torch.Tensor, dynamic: to
     out = torch.empty((t, c), dtype=out_dtype, device=rows.device)
     if t:
         post, limit = (1, clip) if clip is not None else (2, rms_eps) if rms_eps is not None else (0, 0.0)
-        _conv[(t, triton.cdiv(c, 1024))](rows, rows.stride(0), prev, taps, taps if dynamic is None else dynamic, rows if add is None else add, out, C=c, HEAD=128,
-                                         DYNAMIC=dynamic is not None, ADD=add is not None, OUT_F32=out_dtype == torch.float32,
-                                         NORM=(9.0 if dynamic is not None else 5.0) ** 0.5, POST=post, LIMIT=limit, BLOCK=1024, num_warps=4)
+        # key streams (clipped heads) in blocks of two heads: 8,192 rows of C 1,024 295 -> 142 us (sliding), 320 -> 140
+        # (full, dynamic taps), bit-identical; value and MLP streams stay at 1,024 (other sizes within 4 %)
+        block = 256 if post == 1 else 1024
+        _conv[(t, triton.cdiv(c, block))](rows, rows.stride(0), prev, taps, taps if dynamic is None else dynamic, rows if add is None else add, out,
+                                          C=c, HEAD=128, DYNAMIC=dynamic is not None, ADD=add is not None, OUT_F32=out_dtype == torch.float32,
+                                          NORM=(9.0 if dynamic is not None else 5.0) ** 0.5, POST=post, LIMIT=limit, BLOCK=block, num_warps=4)
     return out
 
 
 @triton.jit
-def _mix_part(Rows, stride, Prev, Taps, Add, Residual, States, Queries, row, cols, count, H: tl.constexpr, SLOTS: tl.constexpr, Q: tl.constexpr,
-              S: tl.constexpr, QP: tl.constexpr, CONV: tl.constexpr, ADD: tl.constexpr):
+def _mix_part(Rows, stride, Prev, Taps, Add, Residual, States, Scales, Queries, row, cols, count, H: tl.constexpr, SLOTS: tl.constexpr,
+              Q: tl.constexpr, S: tl.constexpr, QP: tl.constexpr, CONV: tl.constexpr, ADD: tl.constexpr, SCALED: tl.constexpr):
     """A run of the row's columns: (its sources [S, n], the queries' dots with them [QP, S], the own vector's square)."""
     source = tl.arange(0, S)  # the row's sources, padded to S: its `count` block states, then its own vector
     if CONV:  # the row's own vector is the stream's convolution joined to its residual
@@ -717,7 +720,9 @@ def _mix_part(Rows, stride, Prev, Taps, Add, Residual, States, Queries, row, col
         tl.store(Residual + row * H + cols, x)
     else:
         x = tl.load(Add + row * H + cols).to(tl.float32)
-    src = tl.load(States + (row * SLOTS + source[:, None]) * H + cols[None, :], source[:, None] < count, other=0.0)
+    src = tl.load(States + (row * SLOTS + source[:, None]) * H + cols[None, :], source[:, None] < count, other=0.0).to(tl.float32)
+    if SCALED:  # BF16 blocks times their RMS scales: the FP32 normalized states, one multiply each, as `kernels.rms` writes them
+        src = src * tl.load(Scales + row * SLOTS + source, source < count, other=0.0)[:, None]
     src = tl.where(source[:, None] == count, x[None, :], src)
     query = tl.arange(0, QP)
     dots = tl.zeros((QP, S), tl.float32)
@@ -756,17 +761,19 @@ def _mix_square(src, a, Q: tl.constexpr, QP: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=['count', 'rows'])
-def _mix(Rows, stride, Prev, Taps, Add, Residual, States, Queries, Weight, Mixed, Peaks, count, rows, H: tl.constexpr, SLOTS: tl.constexpr,
+def _mix(Rows, stride, Prev, Taps, Add, Residual, States, Scales, Queries, Weight, Mixed, Peaks, count, rows, H: tl.constexpr, SLOTS: tl.constexpr,
          Q: tl.constexpr, S: tl.constexpr, QP: tl.constexpr, CONV: tl.constexpr, ADD: tl.constexpr, NORMED: tl.constexpr, PEAKS: tl.constexpr,
-         EPS: tl.constexpr, MAIN: tl.constexpr, TAIL: tl.constexpr):
+         EPS: tl.constexpr, MAIN: tl.constexpr, TAIL: tl.constexpr, SCALED: tl.constexpr):
     # the row's sources stay in registers, as a power-of-two run of columns and its tail (2,304 = 2,048 + 256), from
     # their one read to the mixes: a 1,678-token prefill's 120 mixes take 39 ms, 46 with passes that re-read them
     row = tl.program_id(0).to(tl.int64)
     main = tl.arange(0, MAIN)
-    src, dots, own_square = _mix_part(Rows, stride, Prev, Taps, Add, Residual, States, Queries, row, main, count, H, SLOTS, Q, S, QP, CONV, ADD)
+    src, dots, own_square = _mix_part(Rows, stride, Prev, Taps, Add, Residual, States, Scales, Queries, row, main, count, H, SLOTS, Q, S, QP, CONV, ADD,
+                                         SCALED)
     if TAIL:
         tail = MAIN + tl.arange(0, TAIL)
-        src2, dots2, own_square2 = _mix_part(Rows, stride, Prev, Taps, Add, Residual, States, Queries, row, tail, count, H, SLOTS, Q, S, QP, CONV, ADD)
+        src2, dots2, own_square2 = _mix_part(Rows, stride, Prev, Taps, Add, Residual, States, Scales, Queries, row, tail, count, H, SLOTS, Q, S, QP,
+                                               CONV, ADD, SCALED)
         dots += dots2
         own_square += own_square2
     source = tl.arange(0, S)
@@ -788,16 +795,38 @@ def _mix(Rows, stride, Prev, Taps, Add, Residual, States, Queries, Weight, Mixed
         tl.store(Peaks + query * rows + row, peaks, query < Q)
 
 
-def mix(states: torch.Tensor, count: int, queries: torch.Tensor, weight: torch.Tensor | None, *, own: torch.Tensor | None = None,
+class States(NamedTuple):
+    """Prefill's normalized block states as BF16 blocks [T, slots, H] and each one's RMS scale [T, slots] FP32
+    (`kernels.state`): value * scale is the FP32 state `kernels.rms` writes, at half the bytes every mix reads (a mix
+    reads all of a row's states; at 8,192 tokens and six of them that is 453 MB in FP32)."""
+    values: torch.Tensor
+    scales: torch.Tensor
+
+    @staticmethod
+    def empty(rows: int, slots: int, hidden: int, device) -> "States":
+        return States(torch.empty((rows, slots, hidden), dtype=torch.bfloat16, device=device),
+                      torch.empty((rows, slots), dtype=torch.float32, device=device))
+
+    def rows(self, at) -> "States":
+        return States(self.values[at], self.scales[at])
+
+    def slots(self, at) -> "States":
+        return States(self.values[:, at].clone(), self.scales[:, at].clone())
+
+
+def mix(states: torch.Tensor | States, count: int, queries: torch.Tensor, weight: torch.Tensor | None, *, own: torch.Tensor | None = None,
         rows: torch.Tensor | None = None, prev: torch.Tensor | None = None, taps: torch.Tensor | None = None,
         add: torch.Tensor | None = None, peaks: torch.Tensor | None = None):
     """Prefill's sublayer inputs: for each of `queries` [Q, H] (FP32, Q <= 4) the softmax mix, by that query, of the
-    rows' first `count` normalized block states (states [T, slots, H] FP32) and the RMS norm of their own vector.
+    rows' first `count` normalized block states (states [T, slots, H] FP32, or `States`) and the RMS norm of their own vector.
     The own vector is `own` [T, H] (BF16 or FP32), or the convolution of a hidden stream joined to its residual
     (`rows`, `prev` and `taps` as `conv`'s, plus `add` when given), which is then returned too, FP32.
     -> [Q, T, H]: each mix RMS-normalized through its row of `weight` [Q, H] as BF16, or FP32 as it is without one;
     with a convolution, (that, the residual [T, H]). With `weight`, `peaks` [Q, T] FP32 receives each normalized row's
     largest |value| (the block maxima `TrunkLinear` quantizes from)."""
+    scales = None
+    if isinstance(states, States):
+        states, scales = states
     t, slots, h = states.shape
     assert peaks is None or (weight is not None and peaks.shape == (queries.shape[0], t) and peaks.is_contiguous())
     q = queries.shape[0]
@@ -811,10 +840,11 @@ def mix(states: torch.Tensor, count: int, queries: torch.Tensor, weight: torch.T
         main = 1 << (h.bit_length() - 1)
         _mix[(t,)](rows if conv else dummy, rows.stride(0) if conv else 0, prev if conv else dummy, dummy if taps is None else taps,
                    (add if conv else own) if (own is not None or add is not None) else dummy,
-                   dummy if residual is None else residual, states, queries, queries if weight is None else weight, out,
+                   dummy if residual is None else residual, states, dummy if scales is None else scales, queries,
+                   queries if weight is None else weight, out,
                    dummy if peaks is None else peaks, count, t, H=h, SLOTS=slots, Q=q, S=triton.next_power_of_2(count + 1),
                    QP=triton.next_power_of_2(q), CONV=conv, ADD=add is not None, NORMED=weight is not None, PEAKS=peaks is not None,
-                   EPS=1e-6, MAIN=main, TAIL=h - main, num_warps=4)
+                   EPS=1e-6, MAIN=main, TAIL=h - main, SCALED=scales is not None, num_warps=4)
     return out if residual is None else (out, residual)
 
 

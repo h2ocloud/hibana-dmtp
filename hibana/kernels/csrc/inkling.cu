@@ -247,6 +247,35 @@ __global__ void __launch_bounds__(kMixThreads) rms_kernel(const void* __restrict
     }
   }
 }
+// grid (rows): a prefill block state as its BF16 row and the scale `rms_kernel` normalizes it by (the same sum, the same
+// rsqrt), so value * scale is rms_kernel's FP32 output bit for bit: x [R, W] BF16 -> values[r * stride], scales[r * slots].
+__global__ void __launch_bounds__(kMixThreads) state_kernel(const uint16_t* __restrict__ x, uint16_t* __restrict__ values,
+                                                            float* __restrict__ scales, int64_t stride, int64_t slots, int width,
+                                                            float eps) {
+  __shared__ float scratch[kMixThreads / 32];
+  const int64_t row = blockIdx.x;
+  const int t = threadIdx.x;
+  float v[kMixPer];
+#pragma unroll
+  for (int i = 0; i < kMixPer; ++i) {
+    const int h = t + i * kMixThreads;
+    v[i] = 0.f;
+    if (h < width) {
+      const uint16_t raw = x[row * width + h];
+      v[i] = bf16_to_float(raw);
+      values[row * stride + h] = raw;
+    }
+  }
+  float ss = 0.f;
+#pragma unroll
+  for (int i = 0; i < kMixPer; ++i) {
+    ss = fmaf(v[i], v[i], ss);
+  }
+  const float scale = rsqrtf(block_sum(ss, scratch) / static_cast<float>(width) + eps);
+  if (t == 0) {
+    scales[row * slots] = scale;
+  }
+}
 // The message gate, m <- (1 - tanh(forget low)) m + tanh(gain low) msg with low = down [rms(m); rms(msg)], then
 // rms(m) * weight. A gate reads 1.2 MB of weights, so `low` runs on `gemv` (`bmm` past four rows) and the steps after
 // it spread over many blocks (one block took 300 us).
@@ -1632,6 +1661,25 @@ torch::Tensor rms(torch::Tensor x, torch::Tensor weight, double eps, bool out_bf
   return out;
 }
 
+// x [R, W] BF16 -> values[:, slot] = x (BF16 [R, slots, W]) and scales[:, slot] its RMS scale (FP32 [R, slots]):
+// a prefill block state, `rms`'s FP32 output as values * scales.
+void state(torch::Tensor x, torch::Tensor values, torch::Tensor scales, int64_t slot, double eps) {
+  check(x.is_cuda() && x.dim() == 2 && x.is_contiguous() && x.scalar_type() == torch::kBFloat16 && x.size(1) <= kMixThreads * kMixPer,
+        "x must be contiguous BF16 [R, W <= 2304]");
+  const int64_t rows = x.size(0), width = x.size(1);
+  check(values.scalar_type() == torch::kBFloat16 && values.is_contiguous() && values.dim() == 3 && values.size(0) == rows &&
+        values.size(2) == width && slot >= 0 && slot < values.size(1), "values must be BF16 [R, slots, W]");
+  check(scales.scalar_type() == torch::kFloat32 && scales.is_contiguous() && scales.dim() == 2 && scales.size(0) == rows &&
+        scales.size(1) == values.size(1), "scales must be FP32 [R, slots]");
+  if (rows == 0) {
+    return;
+  }
+  state_kernel<<<static_cast<unsigned>(rows), kMixThreads, 0, c10::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const uint16_t*>(x.data_ptr()), reinterpret_cast<uint16_t*>(values.data_ptr()) + slot * width,
+      scales.data_ptr<float>() + slot, values.size(1) * width, values.size(1), static_cast<int>(width), static_cast<float>(eps));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // down [P, H] BF16; weights [T, k] FP32; where [T, k] int64 rows of down, or empty for a token's rows in order
 // -> [T, H] BF16.
 torch::Tensor combine(torch::Tensor down, torch::Tensor where, torch::Tensor weights) {
@@ -1691,6 +1739,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gemv", &gemv);
   m.def("qkv", &qkv);
   m.def("rms", &rms);
+  m.def("state", &state);
   m.def("combine", &combine);
   m.def("prefill_gate", &prefill_gate);
 }

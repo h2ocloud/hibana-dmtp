@@ -8,6 +8,7 @@ import torch
 
 from hibana.cache.kv_pool import KvPool
 from hibana.kernels import inkling as kernels
+from hibana.kernels import inkling_prefill as prefill
 from hibana.model.inkling import attention, config as c
 from hibana.model.inkling.attention import Layout, Sequence, rms
 from hibana.model.inkling.model import Layer, attn_res, decode_visit, prefill_visit
@@ -134,7 +135,8 @@ def test_kernel_visit_matches_the_reference_layer(index, fp4, message, kv_dtype,
     hidden = torch.randn((rows, H), generator=gen).to(torch.bfloat16).to(DEVICE)
     count = 2
     states = torch.zeros((rows, 5, H), device=DEVICE)
-    states[:, :count] = rms(torch.randn((rows, count, H), generator=gen).to(DEVICE))
+    blocks16 = torch.randn((rows, count, H), generator=gen).to(torch.bfloat16).to(DEVICE)
+    states[:, :count] = rms(blocks16)
     sources = queries = messages = None
     if message:
         previous = torch.randn((rows, H), generator=gen).to(DEVICE)
@@ -155,7 +157,9 @@ def test_kernel_visit_matches_the_reference_layer(index, fp4, message, kv_dtype,
     for cache in pool.cache(visit):  # the kernels must write the rows' own pages themselves
         cache[own] = 0
 
-    filled, fill_state = states.clone(), state.clone()
+    filled, fill_state = prefill.States.empty(rows, 5, H, DEVICE), state.clone()  # prefill keeps the BF16 blocks and their scales
+    for n in range(count):
+        kernels.state(blocks16[:, n].contiguous(), *filled, n)
     got = prefill_visit(layer, hidden, filled, count, messages.permute(1, 0, 2).contiguous() if message else None, positions,
                         Layout(layout.seqs, fill_state, []), visit, pool)
     assert cosine(got, expected) > 0.999  # the experts quantize their inputs: a rounding apart upstream is a code apart there
@@ -164,7 +168,7 @@ def test_kernel_visit_matches_the_reference_layer(index, fp4, message, kv_dtype,
         cache[own] = 0
     assert torch.equal(fill_state[0], state[0]) and cosine(fill_state[slots.long(), visit].float(), ref_state[slots.long(), visit].float()) > 0.9999
     if layer.boundary:
-        assert cosine(filled[:, count], rms(hidden)) > 0.999999
+        assert cosine(filled.values[:, count].float() * filled.scales[:, count, None], rms(hidden)) > 0.999999
 
     indptr = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32, device=DEVICE)
     windows = None if steps == 1 else torch.zeros((seqs, steps + 1, *state.shape[1:]), dtype=state.dtype, device=DEVICE)
@@ -526,6 +530,7 @@ def test_a_row_alone_matches_it_beside_another(monkeypatch):
     mix = inkling_model.prefill.mix
     monkeypatch.setattr(inkling_model.prefill, "mix", lambda states, *a, **k: mixed.append(states) or mix(states, *a, **k))
     alone = model.logits(model.prefill(ids[:1])["norm"])
+    mixed = [s.values if isinstance(s, inkling_model.prefill.States) else s for s in mixed]
     states = mixed[-1].untyped_storage().data_ptr()  # the output's mix reads the block states
     sources = [s for s in mixed if s.shape[1] == 1]
     assert len(sources) == 2 * 12 and all(s.untyped_storage().data_ptr() != states for s in sources)

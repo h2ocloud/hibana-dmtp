@@ -176,20 +176,20 @@ def with_peaks(x: torch.Tensor, peaks: torch.Tensor | None) -> tuple[torch.Tenso
     return parts
 
 
-def conv_mix(x: torch.Tensor, taps: torch.Tensor, layout: Layout, visit: int, stream: str, add: torch.Tensor | None, states: torch.Tensor,
+def conv_mix(x: torch.Tensor, taps: torch.Tensor, layout: Layout, visit: int, stream: str, add: torch.Tensor | None, states: prefill.States,
              count: int, queries: torch.Tensor, weight: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
     """A hidden stream's convolution joined to its residual and, in the same launch, the mix that reads it
     (`prefill.mix`), sequence by sequence -> (the mixes [Q, T, H], the residual [T, H] FP32)."""
     parts = []
     for (prev, rows), seq in zip(stream_rows(x, layout, visit, stream), layout.seqs):
         at = slice(seq.row, seq.row + seq.count)
-        parts.append(prefill.mix(states[at], count, queries, weight, rows=rows, prev=prev, taps=taps, add=None if add is None else add[at]))
+        parts.append(prefill.mix(states.rows(at), count, queries, weight, rows=rows, prev=prev, taps=taps, add=None if add is None else add[at]))
     if len(parts) == 1:
         return parts[0]
     return torch.cat([mixed for mixed, _ in parts], dim=1), torch.cat([residual for _, residual in parts])
 
 
-def prefill_visit(layer: Layer, hidden: torch.Tensor, states: torch.Tensor, count: int, message: torch.Tensor | None, positions: torch.Tensor,
+def prefill_visit(layer: Layer, hidden: torch.Tensor, states: prefill.States, count: int, message: torch.Tensor | None, positions: torch.Tensor,
                   layout: Layout, visit: int, kv_pool) -> torch.Tensor:
     """`Layer.forward` for prefill rows with its sublayer inputs, convolutions and residuals on kernels. `states` as
     `decode_visit`'s; `message` [4, T, H] FP32, the layer's four messages, in the passes after the first."""
@@ -209,7 +209,7 @@ def prefill_visit(layer: Layer, hidden: torch.Tensor, states: torch.Tensor, coun
         inputs = with_peaks(layer.gate(mixed, message[:3], 0, layer.attn_norms, peaks), peaks)
     attn = layer.attn.forward(*inputs, positions, layout, visit, kv_pool)
     if layer.boundary:
-        kernels.rms(hidden, into=states, slot=count)
+        kernels.state(hidden, *states, count)
         count += 1
     # the attention stream's convolution, its residual and the MLP's input in one launch
     x, residual = conv_mix(attn, layer.attn_taps, layout, visit, "attn", None if layer.boundary else hidden, states, count,
@@ -379,7 +379,11 @@ class Inkling:
         """The 48 visits -> the final norm. Decode and verification rows (`layout.index`) run `decode_visit`, prefill
         rows `prefill_visit`; the rows' normalized block states live in `states`, `count` of them so far."""
         prefill_rows = layout.index is None
-        states = torch.empty((hidden.shape[0], c.NUM_LAYERS // c.BLOCK_LAYERS + 1, c.HIDDEN_SIZE), dtype=torch.float32, device=hidden.device)
+        slots = c.NUM_LAYERS // c.BLOCK_LAYERS + 1
+        if prefill_rows:  # BF16 blocks and their RMS scales (`prefill.States`): what every mix reads, at half the bytes
+            states = prefill.States.empty(hidden.shape[0], slots, c.HIDDEN_SIZE, hidden.device)
+        else:
+            states = torch.empty((hidden.shape[0], slots, c.HIDDEN_SIZE), dtype=torch.float32, device=hidden.device)
         count = 0
         prelude = message = sources = None
         for visit, (index, loop_pass) in enumerate(c.VISITS):
@@ -390,7 +394,7 @@ class Inkling:
                 else:  # the previous pass's two block states (the second still running) are this pass's message sources
                     # copies, not `.contiguous()`: one row's slice is a view of the slot this pass rewrites
                     if prefill_rows:
-                        sources = (states[:, count - 1:count].clone(), hidden)
+                        sources = (states.slots(slice(count - 1, count)), hidden)
                     else:
                         sources = states[:, count - 1:count + 1].clone()
                         kernels.rms(hidden, into=sources, slot=1)
