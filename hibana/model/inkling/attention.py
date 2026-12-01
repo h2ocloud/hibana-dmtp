@@ -98,24 +98,36 @@ class Layout:
 FUSED = True  # False: prefill's queries, convolutions and attention as PyTorch operators (the tests' reference)
 
 
-def stream_rows(x: torch.Tensor, layout: Layout, visit: int, stream: str) -> list[torch.Tensor]:
-    """Per sequence, [3 + n, C] BF16: the stream's three inputs before this forward (zeros before the sequence's first
-    token), then its rows; stores each sequence's new window and the forward's checkpoints."""
+def stream_rows(x: torch.Tensor, layout: Layout, visit: int, stream: str) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Per sequence, (the stream's three inputs before this forward [3, C] BF16, a copy (zeros before the sequence's
+    first token); its rows, a view of `x`); stores each sequence's new window and the forward's checkpoints. The
+    kernels read the two in place (`prefill.conv`, `prefill.mix`): no [3 + n, C] join of the rows is copied."""
     off, width = c.CONV_STREAMS[stream]
     keep = c.CONV_KERNEL - 1
     state = layout.state
     out = []
     for i, seq in enumerate(layout.seqs):
-        prev = state[seq.slot, visit, :, off:off + width] if state is not None else x.new_zeros((keep, width))
-        full = torch.cat([prev, x[seq.row:seq.row + seq.count]], dim=0)
-        out.append(full)
+        # a copy: the window below overwrites this slot before the kernels read it
+        prev = state[seq.slot, visit, :, off:off + width].clone() if state is not None else x.new_zeros((keep, width))
+        rows = x[seq.row:seq.row + seq.count]
+        out.append((prev, rows))
         if state is not None:
             for owner, position, slot in layout.checkpoints:
                 if owner == i:
-                    at = position - seq.start
-                    state[slot, visit, :, off:off + width] = full[at:at + keep]
-            state[seq.slot, visit, :, off:off + width] = full[-keep:]
+                    state[slot, visit, :, off:off + width] = _before(prev, rows, position - seq.start)
+            state[seq.slot, visit, :, off:off + width] = _before(prev, rows, seq.count)
     return out
+
+
+def _before(prev: torch.Tensor, rows: torch.Tensor, end: int) -> torch.Tensor:
+    """The stream's three inputs before row `end` of `rows`, reaching back into `prev`."""
+    keep = prev.shape[0]
+    return rows[end - keep:end] if end >= keep else torch.cat([prev[end:], rows[:end]])
+
+
+def joined(prev: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """[3 + n, C]: the reference path's view of a stream, its three inputs before the rows, then the rows."""
+    return torch.cat([prev, rows], dim=0)
 
 
 def _joined(x: torch.Tensor, add: torch.Tensor | None, out_dtype: torch.dtype | None) -> torch.Tensor:
@@ -136,12 +148,12 @@ def static_conv(x: torch.Tensor, taps: torch.Tensor, layout: Layout, visit: int,
     """c = BF16((conv(x) + x) / sqrt(kernel + 1)) with per-channel taps [C, 4] (FP32, the current token last); with
     `add`, add + c as `out_dtype`; with `clip` or `rms_eps` (a key or value stream), c with each head clipped or
     RMS-normalized."""
-    fulls = stream_rows(x, layout, visit, stream)
+    streams = stream_rows(x, layout, visit, stream)
     if FUSED and x.is_cuda:
-        parts = [prefill.conv(full, taps, add=None if add is None else add[seq.row:seq.row + seq.count], out_dtype=out_dtype or x.dtype,
-                              clip=clip, rms_eps=rms_eps) for full, seq in zip(fulls, layout.seqs)]
+        parts = [prefill.conv(rows, prev, taps, add=None if add is None else add[seq.row:seq.row + seq.count], out_dtype=out_dtype or x.dtype,
+                              clip=clip, rms_eps=rms_eps) for (prev, rows), seq in zip(streams, layout.seqs)]
         return parts[0] if len(parts) == 1 else torch.cat(parts)
-    win = torch.cat([full.unfold(0, c.CONV_KERNEL, 1) for full in fulls])
+    win = torch.cat([joined(*stream).unfold(0, c.CONV_KERNEL, 1) for stream in streams])
     out = (((win.float() * taps).sum(-1) + x.float()) / math.sqrt(c.CONV_KERNEL + 1)).to(x.dtype)
     return _joined(_per_head(out, clip, rms_eps), add, out_dtype)
 
@@ -152,13 +164,13 @@ def dynamic_conv(x: torch.Tensor, static: torch.Tensor, dynamic: torch.Tensor, l
     `dynamic` [T, heads, 4], both indexed by backward distance; (conv(x) + x) / sqrt(2 kernel + 1), as BF16, then each
     head clipped (`clip`) or RMS-normalized (`rms_eps`)."""
     t = x.shape[0]
-    fulls = stream_rows(x, layout, visit, stream)
+    streams = stream_rows(x, layout, visit, stream)
     if FUSED and x.is_cuda:
         dynamic = dynamic.contiguous()
-        parts = [prefill.conv(full, static.view(-1, c.CONV_KERNEL), dynamic=dynamic[seq.row:seq.row + seq.count], clip=clip, rms_eps=rms_eps)
-                 for full, seq in zip(fulls, layout.seqs)]
+        parts = [prefill.conv(rows, prev, static.view(-1, c.CONV_KERNEL), dynamic=dynamic[seq.row:seq.row + seq.count], clip=clip,
+                              rms_eps=rms_eps) for (prev, rows), seq in zip(streams, layout.seqs)]
         return parts[0] if len(parts) == 1 else torch.cat(parts)
-    win = torch.cat([full.unfold(0, c.CONV_KERNEL, 1) for full in fulls]).flip(-1).float().view(t, c.NUM_KV_HEADS, c.HEAD_DIM, c.CONV_KERNEL)
+    win = torch.cat([joined(*stream).unfold(0, c.CONV_KERNEL, 1) for stream in streams]).flip(-1).float().view(t, c.NUM_KV_HEADS, c.HEAD_DIM, c.CONV_KERNEL)
     taps = static + dynamic.float().view(t, c.NUM_KV_HEADS, 1, c.CONV_KERNEL)
     return _per_head((((win * taps).sum(-1).view(t, -1) + x.float()) / math.sqrt(2 * c.CONV_KERNEL + 1)).to(x.dtype), clip, rms_eps)
 

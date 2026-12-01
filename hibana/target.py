@@ -409,7 +409,7 @@ def _inkling() -> Target:
         linear_num_key_heads=0, linear_num_value_heads=0, linear_key_head_dim=0, linear_value_head_dim=0,
         linear_conv_kernel=c.CONV_KERNEL, vocab_size=c.VOCAB_SIZE, rms_norm_eps=c.RMS_NORM_EPS,
         max_position_embeddings=c.MAX_POSITION_EMBEDDINGS, nvfp4_group_size=c.NVFP4_GROUP_SIZE,
-        weight_load_peak_bytes=c.WEIGHT_LOAD_PEAK_BYTES, prefill_chunk=c.PREFILL_CHUNK,
+        weight_load_peak_bytes=c.WEIGHT_LOAD_PEAK_BYTES, prefill_chunk=c.PREFILL_CHUNK, solo_prefill_chunk=c.SOLO_PREFILL_CHUNK,
         num_experts=c.NUM_EXPERTS, experts_per_token=c.EXPERTS_PER_TOKEN, moe_intermediate_size=c.MOE_INTERMEDIATE_SIZE,
         routed_scaling_factor=c.ROUTE_SCALE, stop_token_ids=c.STOP_TOKEN_IDS,
         kv_formats=("fp8", "sim-bf16"),  # sim-bf16: the checkpoint's own unquantized cache

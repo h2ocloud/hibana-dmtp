@@ -574,15 +574,26 @@ def pair_mm(rows: tuple, ids: torch.Tensor, share: int, weight: torch.Tensor, sc
 
 
 @triton.jit
-def _conv(Full, Taps, Dynamic, Add, Y, C: tl.constexpr, HEAD: tl.constexpr, DYNAMIC: tl.constexpr, ADD: tl.constexpr,
+def _stream_row(Rows, stride, Prev, r, C: tl.constexpr, cols, mask):
+    """A stream's row `r` of the chunk ([n, C] at `stride` elements a row), or for r = -3 .. -1 its input before the
+    chunk (`Prev` [3, C], oldest first), as FP32."""
+    if r >= 0:
+        value = tl.load(Rows + r * stride + cols, mask, other=0.0).to(tl.float32)
+    else:
+        value = tl.load(Prev + (3 + r) * C + cols, mask, other=0.0).to(tl.float32)
+    return value
+
+
+@triton.jit
+def _conv(Rows, stride, Prev, Taps, Dynamic, Add, Y, C: tl.constexpr, HEAD: tl.constexpr, DYNAMIC: tl.constexpr, ADD: tl.constexpr,
           OUT_F32: tl.constexpr, NORM: tl.constexpr, POST: tl.constexpr, LIMIT: tl.constexpr, BLOCK: tl.constexpr):
     t = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < C
-    own = tl.load(Full + (t + 3) * C + cols, mask, other=0.0).to(tl.float32)
+    own = tl.load(Rows + t * stride + cols, mask, other=0.0).to(tl.float32)
     acc = tl.zeros((BLOCK,), tl.float32)
     for j in tl.static_range(4):  # the row j steps back
-        value = own if j == 0 else tl.load(Full + (t + 3 - j) * C + cols, mask, other=0.0).to(tl.float32)
+        value = own if j == 0 else _stream_row(Rows, stride, Prev, t - j, C, cols, mask)
         if DYNAMIC:  # taps by backward distance: the layer's per-channel taps plus the row's per-head ones
             tap = tl.load(Taps + cols * 4 + j, mask, other=0.0) + tl.load(Dynamic + t * (C // HEAD) * 4 + (cols // HEAD) * 4 + j, mask, other=0.0).to(tl.float32)
         else:  # taps oldest first
@@ -609,34 +620,36 @@ def _conv(Full, Taps, Dynamic, Add, Y, C: tl.constexpr, HEAD: tl.constexpr, DYNA
         tl.store(Y + t * C + cols, out, mask)
 
 
-def conv(full: torch.Tensor, taps: torch.Tensor, dynamic: torch.Tensor | None = None, add: torch.Tensor | None = None,
+def conv(rows: torch.Tensor, prev: torch.Tensor, taps: torch.Tensor, dynamic: torch.Tensor | None = None, add: torch.Tensor | None = None,
          out_dtype: torch.dtype = torch.bfloat16, clip: float | None = None, rms_eps: float | None = None) -> torch.Tensor:
-    """c[t] = BF16((sum_j tap_j full[t + 3 - j] + full[t + 3]) / sqrt(taps + 1)) over a sequence: full [T + 3, C] BF16 is
-    the stream's three inputs before the forward, then its rows. taps [C, 4] FP32, oldest first; with `dynamic`
+    """c[t] = BF16((sum_j tap_j x[t - j] + x[t]) / sqrt(taps + 1)) over a sequence: x is the stream's rows `rows` [T, C]
+    BF16 (any row stride) after its three inputs before the forward, `prev` [3, C] (read in place: no joined copy).
+    taps [C, 4] FP32, oldest first; with `dynamic`
     [T, C / 128, 4] (a full-attention layer's key or value stream) taps are [C, 4] by backward distance, the row's
     per-head taps are added and the divisor is sqrt(2 taps + 1). -> c; or with `add` [T, C] (FP32 or BF16) add + c,
     as `out_dtype`; or, each head of 128 apart, c clipped to an L2 norm of `clip` (keys) or RMS-normalized with
     `rms_eps` (values), BF16."""
-    t, c = full.shape[0] - 3, full.shape[1]
-    out = torch.empty((t, c), dtype=out_dtype, device=full.device)
+    t, c = rows.shape
+    assert rows.stride(1) == 1 and prev.shape == (3, c) and prev.is_contiguous()
+    out = torch.empty((t, c), dtype=out_dtype, device=rows.device)
     if t:
         post, limit = (1, clip) if clip is not None else (2, rms_eps) if rms_eps is not None else (0, 0.0)
-        _conv[(t, triton.cdiv(c, 1024))](full, taps, taps if dynamic is None else dynamic, full if add is None else add, out, C=c, HEAD=128,
+        _conv[(t, triton.cdiv(c, 1024))](rows, rows.stride(0), prev, taps, taps if dynamic is None else dynamic, rows if add is None else add, out, C=c, HEAD=128,
                                          DYNAMIC=dynamic is not None, ADD=add is not None, OUT_F32=out_dtype == torch.float32,
                                          NORM=(9.0 if dynamic is not None else 5.0) ** 0.5, POST=post, LIMIT=limit, BLOCK=1024, num_warps=4)
     return out
 
 
 @triton.jit
-def _mix_part(Full, Taps, Add, Residual, States, Queries, row, cols, count, H: tl.constexpr, SLOTS: tl.constexpr, Q: tl.constexpr,
+def _mix_part(Rows, stride, Prev, Taps, Add, Residual, States, Queries, row, cols, count, H: tl.constexpr, SLOTS: tl.constexpr, Q: tl.constexpr,
               S: tl.constexpr, QP: tl.constexpr, CONV: tl.constexpr, ADD: tl.constexpr):
     """A run of the row's columns: (its sources [S, n], the queries' dots with them [QP, S], the own vector's square)."""
     source = tl.arange(0, S)  # the row's sources, padded to S: its `count` block states, then its own vector
     if CONV:  # the row's own vector is the stream's convolution joined to its residual
-        own = tl.load(Full + (row + 3) * H + cols).to(tl.float32)
+        own = tl.load(Rows + row * stride + cols).to(tl.float32)
         acc = own * tl.load(Taps + cols * 4 + 3)
         for j in tl.static_range(1, 4):
-            acc += tl.load(Full + (row + 3 - j) * H + cols).to(tl.float32) * tl.load(Taps + cols * 4 + (3 - j))
+            acc += _stream_row(Rows, stride, Prev, row - j, H, cols, cols < H) * tl.load(Taps + cols * 4 + (3 - j))
         x = ((acc + own) / 2.23606797749979).to(tl.bfloat16).to(tl.float32)
         if ADD:
             x += tl.load(Add + row * H + cols).to(tl.float32)
@@ -677,17 +690,17 @@ def _mix_square(src, a, Q: tl.constexpr, QP: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=['count', 'rows'])
-def _mix(Full, Taps, Add, Residual, States, Queries, Weight, Mixed, count, rows, H: tl.constexpr, SLOTS: tl.constexpr, Q: tl.constexpr,
+def _mix(Rows, stride, Prev, Taps, Add, Residual, States, Queries, Weight, Mixed, count, rows, H: tl.constexpr, SLOTS: tl.constexpr, Q: tl.constexpr,
          S: tl.constexpr, QP: tl.constexpr, CONV: tl.constexpr, ADD: tl.constexpr, NORMED: tl.constexpr, EPS: tl.constexpr,
          MAIN: tl.constexpr, TAIL: tl.constexpr):
     # the row's sources stay in registers, as a power-of-two run of columns and its tail (2,304 = 2,048 + 256), from
     # their one read to the mixes: a 1,678-token prefill's 120 mixes take 39 ms, 46 with passes that re-read them
     row = tl.program_id(0).to(tl.int64)
     main = tl.arange(0, MAIN)
-    src, dots, own_square = _mix_part(Full, Taps, Add, Residual, States, Queries, row, main, count, H, SLOTS, Q, S, QP, CONV, ADD)
+    src, dots, own_square = _mix_part(Rows, stride, Prev, Taps, Add, Residual, States, Queries, row, main, count, H, SLOTS, Q, S, QP, CONV, ADD)
     if TAIL:
         tail = MAIN + tl.arange(0, TAIL)
-        src2, dots2, own_square2 = _mix_part(Full, Taps, Add, Residual, States, Queries, row, tail, count, H, SLOTS, Q, S, QP, CONV, ADD)
+        src2, dots2, own_square2 = _mix_part(Rows, stride, Prev, Taps, Add, Residual, States, Queries, row, tail, count, H, SLOTS, Q, S, QP, CONV, ADD)
         dots += dots2
         own_square += own_square2
     source = tl.arange(0, S)
@@ -707,23 +720,28 @@ def _mix(Full, Taps, Add, Residual, States, Queries, Weight, Mixed, count, rows,
 
 
 def mix(states: torch.Tensor, count: int, queries: torch.Tensor, weight: torch.Tensor | None, *, own: torch.Tensor | None = None,
-        full: torch.Tensor | None = None, taps: torch.Tensor | None = None, add: torch.Tensor | None = None):
+        rows: torch.Tensor | None = None, prev: torch.Tensor | None = None, taps: torch.Tensor | None = None,
+        add: torch.Tensor | None = None):
     """Prefill's sublayer inputs: for each of `queries` [Q, H] (FP32, Q <= 4) the softmax mix, by that query, of the
     rows' first `count` normalized block states (states [T, slots, H] FP32) and the RMS norm of their own vector.
     The own vector is `own` [T, H] (BF16 or FP32), or the convolution of a hidden stream joined to its residual
-    (`full` [T + 3, H] BF16 and `taps` as `conv`'s, plus `add` when given), which is then returned too, FP32.
+    (`rows`, `prev` and `taps` as `conv`'s, plus `add` when given), which is then returned too, FP32.
     -> [Q, T, H]: each mix RMS-normalized through its row of `weight` [Q, H] as BF16, or FP32 as it is without one;
     with a convolution, (that, the residual [T, H])."""
     t, slots, h = states.shape
     q = queries.shape[0]
+    conv = rows is not None
+    if conv:
+        assert rows.shape == (t, h) and rows.stride(1) == 1 and prev.shape == (3, h) and prev.is_contiguous()
     out = torch.empty((q, t, h), dtype=torch.float32 if weight is None else torch.bfloat16, device=states.device)
-    residual = torch.empty((t, h), dtype=torch.float32, device=states.device) if full is not None else None
+    residual = torch.empty((t, h), dtype=torch.float32, device=states.device) if conv else None
     if t:
         dummy = states
         main = 1 << (h.bit_length() - 1)
-        _mix[(t,)](dummy if full is None else full, dummy if taps is None else taps, (own if full is None else add) if (own is not None or add is not None) else dummy,
+        _mix[(t,)](rows if conv else dummy, rows.stride(0) if conv else 0, prev if conv else dummy, dummy if taps is None else taps,
+                   (add if conv else own) if (own is not None or add is not None) else dummy,
                    dummy if residual is None else residual, states, queries, queries if weight is None else weight, out, count, t,
-                   H=h, SLOTS=slots, Q=q, S=triton.next_power_of_2(count + 1), QP=triton.next_power_of_2(q), CONV=full is not None,
+                   H=h, SLOTS=slots, Q=q, S=triton.next_power_of_2(count + 1), QP=triton.next_power_of_2(q), CONV=conv,
                    ADD=add is not None, NORMED=weight is not None, EPS=1e-6, MAIN=main, TAIL=h - main, num_warps=4)
     return out if residual is None else (out, residual)
 

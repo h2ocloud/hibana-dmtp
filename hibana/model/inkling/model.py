@@ -171,9 +171,9 @@ def conv_mix(x: torch.Tensor, taps: torch.Tensor, layout: Layout, visit: int, st
     """A hidden stream's convolution joined to its residual and, in the same launch, the mix that reads it
     (`prefill.mix`), sequence by sequence -> (the mixes [Q, T, H], the residual [T, H] FP32)."""
     parts = []
-    for full, seq in zip(stream_rows(x, layout, visit, stream), layout.seqs):
-        rows = slice(seq.row, seq.row + seq.count)
-        parts.append(prefill.mix(states[rows], count, queries, weight, full=full, taps=taps, add=None if add is None else add[rows]))
+    for (prev, rows), seq in zip(stream_rows(x, layout, visit, stream), layout.seqs):
+        at = slice(seq.row, seq.row + seq.count)
+        parts.append(prefill.mix(states[at], count, queries, weight, rows=rows, prev=prev, taps=taps, add=None if add is None else add[at]))
     if len(parts) == 1:
         return parts[0]
     return torch.cat([mixed for mixed, _ in parts], dim=1), torch.cat([residual for _, residual in parts])
