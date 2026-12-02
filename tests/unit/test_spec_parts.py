@@ -312,3 +312,67 @@ def test_row_budget_keeps_each_buckets_cap():
     assert capped.choose(_requests(4)) == 7 and capped.choose(_requests(1)) == 15
     assert max(capped.allot(_requests(4), sure, 15)[0]) <= 7 and capped.allot(_requests(1), sure[:1], 15)[0] == [15]
     assert capped.allot(_requests(3, greedy=False), None, 15)[0] == [7] * 3
+
+
+def _timed_spec(times, budgets={1: (2, 4), 2: (4, 8)}):
+    """A SpecDecoder holding only what measure_costs reads; its graphs' timings come from `times` in order."""
+    from hibana.engine.depth import RowBudget
+    from hibana.engine.spec import SpecDecoder
+    spec = SpecDecoder.__new__(SpecDecoder)
+    spec.depth_policy, spec.k = RowBudget(15, tuple(budgets), packed_rows=budgets), 15
+    spec.proposer = SimpleNamespace(requirements=ProposerRequirements("dflash2", max_depth=15))
+    spec.ex = SimpleNamespace(max_context=8192, max_batch=2, _cache_identity=lambda: {"target": "qwen38"})
+    replays, times = [], iter(times)
+
+    def time_replay(b, rows, context, rounds):
+        replays.append((b, rows))
+        return next(times)
+    spec.ragged_graphs = SimpleNamespace(sizes=tuple(sorted(budgets)), budgets=budgets, steps=16, max_context=8207,
+                                         time_replay=time_replay)
+    return spec, replays
+
+
+def test_verify_costs_are_measured_once_per_identity(tmp_path, monkeypatch):
+    from hibana.engine import config, startup_cache
+    build = {"source": "a"}
+    monkeypatch.setattr(startup_cache, "build_identity", lambda: dict(build))
+
+    def start(times, **settings):
+        spec, replays = _timed_spec(times)
+        with config.using(config.EngineConfig(results=str(tmp_path), **settings)):
+            spec.measure_costs()
+        return spec.depth_policy.costs, len(replays)
+
+    measured = [50.1, 51.25, 52.3, 60.7]
+    first, n = start(measured)
+    assert n == 4 and list(first.values()) == measured
+    assert start([]) == (first, 0)  # a restart loads the same numbers and times nothing
+    assert start([], ssd_dir="/elsewhere") == (first, 0)  # where files go is not part of the identity
+    assert start([70.0] * 4, spec_depths="1:7")[1] == 4  # a setting, a build or a graph shape times again
+    build["source"] = "b"
+    assert start([70.0] * 4)[1] == 4
+    spec, replays = _timed_spec([70.0] * 6, budgets={1: (2, 4), 2: (4, 8, 12)})
+    with config.using(config.EngineConfig(results=str(tmp_path))):
+        spec.measure_costs()
+    assert len(replays) == 5
+    build["source"] = "a"
+    for record in (tmp_path / "startup" / "verify-costs").iterdir():  # a partial record is a miss, then replaced
+        record.write_text(record.read_text()[:-9])
+    assert start(measured)[1] == 4 and start([]) == (first, 0)
+    spec, replays = _timed_spec(measured)
+    with config.using(config.EngineConfig(results=None)):
+        spec.measure_costs()  # HIBANA_RESULTS unset: nothing kept
+    assert len(replays) == 4
+
+
+def test_build_identity_follows_kernel_sources_not_bytecode(tmp_path):
+    from hibana.engine.startup_cache import tree_hash
+    source = tmp_path / "kernels" / "csrc" / "verify.cu"
+    source.parent.mkdir(parents=True)
+    source.write_text("a")
+    before = tree_hash(tmp_path)
+    (tmp_path / "__pycache__").mkdir()
+    (tmp_path / "__pycache__" / "spec.cpython-312.pyc").write_bytes(b"compiled")
+    assert tree_hash(tmp_path) == before
+    source.write_text("b")
+    assert tree_hash(tmp_path) != before

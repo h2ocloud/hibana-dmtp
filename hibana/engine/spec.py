@@ -17,8 +17,8 @@ from hibana.engine.contracts import Proposer, StepInputs, VerifiedFeatures
 from hibana.engine.debug import debug_sync
 from hibana.engine.upload import upload
 from hibana.engine.depth import RowBudget
-from hibana.distributed import all_reduce_max, get_tp_info
-from hibana.engine import graph_set, sampling_rng
+from hibana.distributed import all_reduce_max, all_reduce_min, get_tp_info
+from hibana.engine import graph_set, sampling_rng, startup_cache
 from hibana.engine.rejection import Proposal, distribution, verify_batch, verify_rows
 from hibana.engine import accept_graphs
 from hibana.engine.accept_graphs import AcceptGraphs
@@ -228,6 +228,7 @@ class SpecDecoder:
         return out
 
     COST_CONTEXT = 4096  # cached tokens per request while measuring verify costs
+    COST_REPLAYS = 7  # timed replays of each verify graph (their median)
 
     @property
     def drafts_short(self) -> bool:
@@ -242,13 +243,45 @@ class SpecDecoder:
             return
         ragged = self.ragged_graphs
         context = min(self.COST_CONTEXT, self.ex.max_context - 1)  # the graphs hold max_context + k cached tokens
-        for b in ragged.sizes:
-            for rows in ragged.budgets[b]:
-                policy.costs[b, rows] = ragged.time_replay(b, rows, context)
+        wanted = [(b, rows) for b in ragged.sizes for rows in ragged.budgets[b]]
+        identity = self._cost_identity(context)
+        costs = self._stored_costs(identity, wanted)
+        # every rank measures when any lacks the record: the graphs' all-reduces need each rank replaying them
+        loaded = all_reduce_min(int(costs is not None))[0] == 1
+        if not loaded:
+            costs = [ragged.time_replay(b, rows, context, self.COST_REPLAYS) for b, rows in wanted]
+            startup_cache.store("verify-costs", identity, [[b, rows, ms] for (b, rows), ms in zip(wanted, costs)])
+        policy.costs.update(zip(wanted, costs))
         self._common_costs()
         if log:
+            log(f"  verify costs: {'loaded' if loaded else 'measured'} ({startup_cache.path('verify-costs', identity) or 'not kept'})")
             for b in ragged.sizes:
                 log(f"  verify cost, batch {b}: " + ", ".join(f"{r} rows {policy.costs[b, r]:.1f}" for r in ragged.budgets[b]) + " ms")
+
+    def _cost_identity(self, context: int) -> dict:
+        """What the verify graphs' times depend on beyond the build (startup_cache.build_identity): the target and its
+        weights (the executor's cache identity, tensor-parallel rank included), the proposer's features and depth, the
+        graphs' shapes, the timed context and the settings."""
+        req = self.proposer.requirements
+        ragged = self.ragged_graphs
+        return {"build": startup_cache.build_identity(), "engine": self.ex._cache_identity(),
+                "proposer": [req.name, repr(req.features), repr(req.capabilities), self.k,
+                             repr(getattr(self.proposer, "cache_identity", None))],
+                "graphs": {"steps": ragged.steps, "max_context": ragged.max_context, "max_batch": self.ex.max_batch,
+                           "budgets": [[b, list(r)] for b, r in sorted(ragged.budgets.items())],
+                           "context": context, "replays": self.COST_REPLAYS},
+                "settings": startup_cache.settings_identity()}
+
+    @staticmethod
+    def _stored_costs(identity: dict, wanted: list[tuple[int, int]]) -> list[float] | None:
+        """The costs a previous start measured with this identity, in `wanted` order, or None."""
+        stored = startup_cache.load("verify-costs", identity)
+        try:
+            table = {(int(b), int(rows)): float(ms) for b, rows, ms in stored}
+            costs = [table[key] for key in wanted]
+        except (TypeError, ValueError, KeyError):
+            return None
+        return costs if len(table) == len(wanted) and all(0 < ms < float("inf") for ms in costs) else None
 
     def _common_costs(self) -> None:
         """Tensor-parallel ranks decide alike only from the same numbers: every rank keeps the slowest rank's costs."""

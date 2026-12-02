@@ -68,8 +68,13 @@ the command line (`hibana serve --help`), the environment, the config file (`HIB
 `config/gb10.env` in the checkout, else `~/.config/hibana/hibana.env`; [example](../config/gb10.env.example)), the
 target's settings (port, service, drafter), the profile's defaults, then the built-in defaults: models in
 `HIBANA_HF_CACHE` (default `$HF_HOME`, else `~/.cache/huggingface`; Flash-Next in `HIBANA_FLASHNEXT_CACHE`, default the
-same) and results, traces, 3-bit checkpoints and logs in `HIBANA_RESULTS` (default
-`~/.local/share/hibana`; [the former names](#upgrading-from-sharar) are read too). The server reads the resolved settings once into `EngineConfig`
+same) and results, traces, 3-bit checkpoints, startup caches and logs in `HIBANA_RESULTS` (default
+`~/.local/share/hibana`; [the former names](#upgrading-from-sharar) are read too). The startup caches
+(`$HIBANA_RESULTS/startup`, [engine/startup_cache.py](../hibana/engine/startup_cache.py)) keep what a start measures the
+same way every time, the [verify costs](#adaptive-verification-dflash2), named by everything that changes them (every
+file of the `hibana` package, the installed packages, the GPU and driver, the model and draft, the graph shapes and the
+settings), so a restart of the same build loads them; delete the directory to measure again (a table timed while something
+else used the GPU keeps that noise). The server reads the resolved settings once into `EngineConfig`
 ([engine/config.py](../hibana/engine/config.py)); `/get_server_info` reports them under `config`.
 
 | Setting | Launcher default | Override |
@@ -132,7 +137,8 @@ DFlash2 drafts its whole block in one forward, then verifies only the drafts wor
   shift per position, learned from the positions the target tested, corrects it while serving. Request i's draft j is
   worth its survival S_ij = q_i1 ... q_ij: acceptance stops at the first rejection.
 - **Costs.** After graph capture every verify graph is timed per batch bucket and row total (random tokens, 4K cached
-  tokens a row; on two Sparks the slower rank's time); what the graphs do not cover (drafting, acceptance, feedback,
+  tokens a row; on two Sparks the slower rank's time), once per build and settings: a restart loads the table from
+  the startup cache (35 s of the 27B's `throughput` start); what the graphs do not cover (drafting, acceptance, feedback,
   longer contexts) is a moving mean of each round's GPU time beyond its graph. The table carries the hardware's steps:
   the 27B's 3-bit copies serve calls of at most 128 rows.
 - **Rule.** Verify the seats that maximize sum(S) - rate x cost(rows), rate the batch bucket's measured tokens per ms.
@@ -142,8 +148,8 @@ DFlash2 drafts its whole block in one forward, then verifies only the drafts wor
   one shallow. Steady state, the 27B's throughput settings at 10K context: x1.04 at 8 requests and x1.12 at 16 against
   one depth for the batch with the same scores, equal at 1-4. Packed rounds accept on the host:
   `HIBANA_DEVICE_ACCEPT` applies to fixed-depth rounds only. The rows a round verifies follow timed costs, so two
-  servers of the same build can verify differently and part at a near tie (one greedy h2h reply in 18 did); `exact`
-  keeps the fixed depth so its runs repeat.
+  servers that timed their graphs apart (another Spark, a cleared cache) can verify differently and part at a near tie
+  (one greedy h2h reply in 18 did); `exact` keeps the fixed depth so its runs repeat.
 - **Sampled batches** verify one depth for every request, chosen before drafting from the drafts' survival per
   position over past rounds, so rejection sampling stays exact; a greedy batch with a constrained request (a grammar)
   verifies every request at the cap.
