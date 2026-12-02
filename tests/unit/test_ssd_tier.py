@@ -1429,8 +1429,8 @@ def test_the_scheduler_head_admits_without_a_synchronous_restore_while_another_r
     assert a.prefix_len == len(IDS) and not tier._held
 
 
-# ---- a sliding pool (`KvPool.sliding`): a tail stores the window before its end ----
-SSD_WINDOW = 48
+# ---- a sliding pool (`KvPool.sliding`): window objects of 64 tokens and the tail's own rows store the window ----
+SSD_WINDOW = 200  # a tail at 549 reads [349, 549): window objects ending 448 and 512, and the tail's 35 + 37 rows
 
 
 def window_engine(tmp_path, pages=4096, window_pages=512):
@@ -1528,3 +1528,173 @@ def test_a_restore_without_window_room_evicts_nothing_for_its_pages(tmp_path):
     assert tier.restore(cache, IDS + [7]) == 0
     assert cache.cached_tokens == cached and kv.free_count == free and cache.node_at(b).in_l1
     window_check(cache, kv, held[:kv.sliding.num_pages - 11])
+
+
+def window_turn(cache, tier, kv, sp, ids, more, seed):
+    """A short turn on a stored prefix: `more` tokens past `ids` (the tree's), their K/V and window rows random, a
+    snapshot at the end, backed up. Returns the new sequence and its snapshot's bytes."""
+    node = cache.node_at(ids)
+    _, new = kv.alloc_with_ids(len(more))
+    kv.sliding.alloc(new)
+    seq, pages = ids + more, torch.cat([cache.path_pages(node), torch.tensor(new, dtype=torch.int32)])
+    g = torch.Generator().manual_seed(seed)
+    rows = torch.tensor(new, dtype=torch.long)
+    for lid in kv.layer_ids:
+        for pool in (kv.k[lid], kv.v[lid]):
+            pool.view(torch.uint8)[rows] = torch.randint(0, 120, (len(rows), *pool.shape[1:]), generator=g, dtype=torch.uint8)
+    window = kv.sliding.map_pages(torch.tensor(new, dtype=torch.int32)).long()
+    for lid in sorted(kv.sliding.layers):
+        for pool in kv.sliding.cache(lid):
+            pool.view(torch.uint8)[window] = torch.randint(0, 120, (len(window), *pool.shape[1:]), generator=g, dtype=torch.uint8)
+    slot = sp.alloc()
+    sp.conv_all[:, slot] = torch.randn(sp.conv_all[:, slot].shape, generator=g).to(torch.bfloat16)
+    cache.insert(seq, pages, snaps({len(seq): slot}, spare=True), page_ids=[-1] * len(ids) + new)
+    kv.sliding.unref(new)
+    tier.backup(cache, seq, (len(seq),))
+    return seq, window_bytes(cache, kv, sp, seq)
+
+
+def test_a_short_turn_writes_only_its_new_window_objects(tmp_path, monkeypatch):
+    """Two resume points 30 tokens apart share their windows' objects: the second writes only the one ending past the
+    first's last, and both restore byte-exact from the SSD."""
+    cache, tier, kv, sp = window_engine(tmp_path)
+    written = []
+    submit = tier._submit
+    monkeypatch.setattr(tier, "_submit", lambda kind, key, *a, **k: (written.append((kind, a[1] + len(a[2]))), submit(kind, key, *a, **k))[1])
+    first = window_release(cache, tier, kv, sp, IDS, seed=7)
+    settle(cache, tier)
+    assert sorted(e for k, e in written if k == "win") == [448, 512]
+    written.clear()
+    seq, second = window_turn(cache, tier, kv, sp, IDS, list(range(9000, 9030)), seed=8)
+    settle(cache, tier)
+    assert [e for k, e in written if k == "win"] == [576]  # [379, 579): 448 and 512 are stored already
+    evict_all(cache, kv)
+    settle(cache, tier)
+    assert tier.restore(cache, seq + [7]) == len(seq)
+    window_check(cache, kv)
+    assert same(window_bytes(cache, kv, sp, seq), second)
+    evict_all(cache, kv)
+    settle(cache, tier)
+    assert tier.restore(cache, IDS + [5]) == len(IDS)  # the first resume point still has its objects
+    assert same(window_bytes(cache, kv, sp, IDS), first)
+
+
+def test_a_restart_lists_a_tail_only_with_its_window_objects(tmp_path):
+    cache, tier, kv, sp = window_engine(tmp_path)
+    before = window_release(cache, tier, kv, sp, IDS, seed=9)
+    settle(cache, tier)
+    evict_all(cache, kv)
+    settle(cache, tier)
+    cache2, tier2, kv2, sp2 = window_engine(tmp_path)
+    assert tier2.rebuild(cache2) == 1
+    assert tier2.restore(cache2, IDS + [5]) == len(IDS)
+    window_check(cache2, kv2)
+    assert same(window_bytes(cache2, kv2, sp2, IDS), before)
+    cache3, tier3, kv3, sp3 = window_engine(tmp_path)  # a lost window object: the tail is not listed, and goes
+    victim = next(iter(n for n in cache2._walk() if n.windows)).windows
+    tier3.store.delete("win", next(iter(victim.values())).key)
+    tier3.store.wait()
+    assert tier3.rebuild(cache3) == 0 and not any((tmp_path / "v2").rglob("*.tail"))
+
+
+def test_an_async_restore_pins_resident_window_pages_against_snapshot_eviction(tmp_path):
+    """An async restore reusing resident window pages from an unlocked ancestor snapshot must ref them until `_finish`,
+    or evicting that ancestor snapshot mid-restore drops their window pages before `cache.insert` runs."""
+    cache, tier, kv, sp = window_engine(tmp_path)
+    tier.min_hit = 16  # 30-token extension stays inside SSD_WINDOW=200 so resident window pages overlap
+    window_release(cache, tier, kv, sp, IDS, seed=10)
+    settle(cache, tier)
+    seq, second = window_turn(cache, tier, kv, sp, IDS, list(range(9100, 9130)), seed=11)
+    settle(cache, tier)
+    # Demote only the deeper leaf; the ancestor (`IDS`) stays in L1 with an unlocked snapshot holding its window.
+    cache._evict_leaf(cache.node_at(seq), "kv")
+    settle(cache, tier)
+    assert cache.node_at(IDS).in_l1 and cache.node_at(IDS).snapshot is not None and not cache.node_at(seq).in_l1
+    assert not cache.restore_async(seq + [7])
+    window_check(cache, kv)
+    # Evict the unlocked ancestor snapshot while the restore is in flight.
+    cache.evict(need_slots=sp.num_slots)
+    assert cache.node_at(IDS).snapshot is None
+    window_check(cache, kv)
+    tier._drive(tier._job)
+    tier.step(cache)
+    assert tier._job is None
+    cache.release(seq + [7])
+    window_check(cache, kv)
+    assert same(window_bytes(cache, kv, sp, seq), second)
+
+
+def test_reattaching_an_inflight_tail_rewrites_deleted_window_objects(tmp_path, monkeypatch):
+    """If a prefix is pruned while its tail is still in flight after its window objects already completed and were
+    deleted, re-inserting and reattaching the tail must rewrite the missing window objects."""
+    import threading
+    import time
+    cache, tier, kv, sp = window_engine(tmp_path)
+    before = window_release(cache, tier, kv, sp, IDS, seed=12)
+    node = cache.node_at(IDS)
+    # Drain the KV blocks first so only the window objects and tail are in flight below.
+    settle(cache, tier)
+    tier._discard("tail", node.tail)
+    for ref in node.windows.values():
+        tier._discard("win", ref)
+    node.tail = None
+    node.windows.clear()
+    tier.store.wait()
+    gate = threading.Event()
+    started = threading.Event()
+    real_write = tier.store._write
+
+    def slow_tail(header, tensors, buf):
+        if header.kind == "tail":
+            started.set()
+            gate.wait(timeout=5)
+        return real_write(header, tensors, buf)
+
+    monkeypatch.setattr(tier.store, "_write", slow_tail)
+    assert tier._write_tail(node, len(IDS), wait=True)
+    assert started.wait(timeout=5)
+    # Wait for the window objects (submitted before the tail) to complete while the tail stays blocked.
+    while any(not r.ready for r in node.windows.values()):
+        tier._finish_writes()
+        time.sleep(0.005)
+    # Discard the tail (still in flight -> doomed) and its already-ready window objects (deleted from disk).
+    tail_key = node.tail.key
+    tier._discard("tail", node.tail)
+    for ref in node.windows.values():
+        tier._discard("win", ref)
+    node.tail = None
+    node.windows.clear()
+    assert ("tail", tail_key) in tier.inflight and ("tail", tail_key) in tier.doomed
+    # Reattaching the in-flight tail must rewrite the deleted window objects.
+    assert tier._write_tail(node, len(IDS), wait=True)
+    gate.set()
+    settle(cache, tier)
+    evict_all(cache, kv)
+    settle(cache, tier)
+    assert tier.restore(cache, IDS + [7]) == len(IDS)
+    window_check(cache, kv)
+    assert same(window_bytes(cache, kv, sp, IDS), before)
+
+
+def test_failed_window_write_drops_unusable_leaf_and_budget_trims_unused_resident_windows(tmp_path, monkeypatch):
+    """Unused window objects on L1 nodes are trimmed under disk budget, and an SSD-only leaf whose window object write
+    failed is dropped instead of lingering as an unrestorable zombie."""
+    cache, tier, kv, sp = window_engine(tmp_path)
+    window_release(cache, tier, kv, sp, IDS, seed=13)
+    settle(cache, tier)
+    assert tier.used > 0 and any(n.windows for n in cache._walk(l1_only=True))
+    tier.budget = 0
+    tier.step(cache)
+    settle(cache, tier)
+    assert tier.used == 0 and not any(n.windows for n in cache._walk(l1_only=True))
+
+    # Now fail window writes while letting the tail write succeed: the demoted leaf must be dropped as unusable.
+    cache2, tier2, kv2, sp2 = window_engine(tmp_path / "fail_win")
+    real = tier2.store._write
+    monkeypatch.setattr(tier2.store, "_write", lambda h, t, b: (_ for _ in ()).throw(OSError(28, "No space")) if h.kind == "win" else real(h, t, b))
+    window_release(cache2, tier2, kv2, sp2, IDS, seed=14)
+    node = cache2.node_at(IDS)
+    assert tier2._write_tail(node, len(IDS), wait=True)
+    cache2._demote(node)
+    settle(cache2, tier2)
+    assert cache2.ssd_nodes == 0 and tier2.prefixes == 0 and not cache2.root.children

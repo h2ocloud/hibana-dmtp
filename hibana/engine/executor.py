@@ -383,7 +383,8 @@ class Executor:
         if getattr(self.kv_pool, "nvfp4", False):  # FP8 records keep their identity
             identity["kv_format"] = "nvfp4"
         if (sliding := getattr(self.kv_pool, "sliding", None)) is not None:  # a block holds the full layers' rows, a tail the window's too
-            identity["window_pool"] = sliding.window
+            from hibana.cache.ssd import WINDOW_BLOCK
+            identity["window_pool"] = f"{sliding.window}:{WINDOW_BLOCK}"  # the window, and its objects' tokens
         arithmetic = getattr(self.model, "arithmetic_identity", None)
         if arithmetic is not None:
             identity["arithmetic"] = arithmetic

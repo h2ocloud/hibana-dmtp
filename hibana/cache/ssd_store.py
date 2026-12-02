@@ -1,7 +1,7 @@
 """SSD store: content-addressed KV blocks and prefix tails on the local NVMe.
 
 The tiered radix tree (`radix.py`) records what is on disk; this module only
-stores and returns objects. Two kinds:
+stores and returns objects. Three kinds:
 
 - `kv`: one block of `block` tokens (default `BLOCK`), keyed by a chained hash
   of every token from the root, so a shared prefix is stored once whatever
@@ -10,6 +10,10 @@ stores and returns objects. Two kinds:
 - `tail`: the end of a stored prefix: the KV of its last partial block, the GDN
   snapshot at its exact length, the state pool's per-slot aux and the drafter
   payload. Keyed by the last full block's hash and the partial tokens.
+- `win`: with a sliding pool, its layers' K/V of a run of tokens ending at a
+  multiple of the window block (`ssd.WINDOW_BLOCK`), keyed like a tail by the
+  last full block's hash and the tokens since it, so every resume point whose
+  window covers the run shares one copy.
 
 A file is a header (magic, the JSON's size and CRC32, the JSON, padded to
 4 KiB) and the payload segments, each 256-byte aligned. The header names its
@@ -96,13 +100,20 @@ def tail_hash(last_block: bytes, tokens) -> bytes:
     return hashlib.sha256(b"tail" + last_block + _token_bytes(tokens)).digest()
 
 
+def window_hash(last_block: bytes, tokens) -> bytes:
+    return hashlib.sha256(b"win" + last_block + _token_bytes(tokens)).digest()
+
+
+KEYS = {"kv": block_hash, "tail": tail_hash, "win": window_hash}
+
+
 def _seg_pad(n: int) -> int:
     return (n + SEG_ALIGN - 1) // SEG_ALIGN * SEG_ALIGN
 
 
 @dataclass
 class Header:
-    kind: str  # "kv" or "tail"
+    kind: str  # "kv", "tail" or "win"
     key: str  # hex of its hash
     parent: str  # hex of the previous block's hash (the root hash for the first)
     start: int  # absolute position of its first token
@@ -138,8 +149,7 @@ class Header:
                 or any(not isinstance(v, list) for v in self.scalars.values())):
             raise ValueError("invalid header fields")
         parent, key = bytes.fromhex(self.parent), bytes.fromhex(self.key)
-        want = block_hash(parent, self.tokens) if self.kind == "kv" else tail_hash(parent, self.tokens)
-        if self.kind not in ("kv", "tail") or key != want:
+        if self.kind not in KEYS or key != KEYS[self.kind](parent, self.tokens):
             raise ValueError("key does not match its tokens")
         names, total = set(), 0
         for segment in self.segments:

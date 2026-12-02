@@ -63,9 +63,10 @@ visit to its layer and pass): a visit is what holds per-request state.
   forward maps its page lists to window pages once (`kernels/inkling_attention.window_indices`).
 - **Convolution windows.** A visit's four streams keep their last three inputs: 1.83 MiB a slot
   (`StatePool` aux `inkling_conv`, `Target.slot_state_bytes`), snapshotted like a recurrent state.
-- **The SSD tier** stores a prefix's K/V with its pages' other rows (DSpark's context) and its snapshot's convolution
-  windows, as it stores a recurrent state, and the sliding pool's K/V of the 1,024 tokens before
-  the snapshot in its tail; a resume from the SSD matches one from memory bit for bit.
+- **The SSD tier** stores a prefix's full-layer K/V with its pages' other rows (DSpark's context), its snapshot's
+  convolution windows (as it stores a recurrent state), and the sliding pool's K/V of the 1,024 tokens before the
+  snapshot as shared 64-token window objects (plus any unaligned head/trail rows in the tail); a resume from the SSD
+  matches one from memory bit for bit.
 
 ## Arithmetic
 

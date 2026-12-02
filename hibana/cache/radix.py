@@ -70,6 +70,7 @@ class Node:
     last_access: int = field(default_factory=tick)  # KV recency (a logical tick): each resume along the path, each insert
     blocks: dict[int, SsdRef] = field(default_factory=dict)  # KV blocks on the SSD whose last token is in this node, by absolute end
     tail: SsdRef | None = None  # the tail of a prefix stored on the SSD, ending exactly at this node's end
+    windows: dict[int, SsdRef] = field(default_factory=dict)  # window blocks on the SSD ending in this node, by absolute end
 
     @property
     def in_l1(self) -> bool:
@@ -99,6 +100,14 @@ def window_tail(node: Node, count: int) -> list[int]:
     return [p for part in reversed(parts) for p in part]
 
 
+def window_split(end: int, window: int, block: int) -> tuple[int, int, int]:
+    """A resume point at `end` reads the sliding layers' K/V of [lo, end), lo = max(0, end - window). The whole
+    window blocks of `block` tokens inside it end at first, first + block, .., last (none when first > last); the rows
+    before the first and after the last are the tail's own. -> (lo, first, last)."""
+    lo = max(0, end - window)
+    return lo, -(-lo // block) * block + block, end // block * block
+
+
 def owner_kind(owner) -> str:
     """A lock's owner, for stats and checks: "request", "restore" (an SSD restore job) or "probe" (admission)."""
     return owner if isinstance(owner, str) else getattr(owner, "lock_kind", "request")
@@ -124,6 +133,7 @@ class SsdHit:
     blocks: list[tuple[int, SsdRef]]  # (absolute end, ref) of the blocks to read, ascending
     tail: SsdRef
     l1_end: int  # the path's KV is in L1 up to here (a node end): only the blocks past it are read
+    windows: list[tuple[int, SsdRef]] = field(default_factory=list)  # (absolute end, ref) of its window's blocks, ascending
 
 
 @dataclass
@@ -234,17 +244,19 @@ class RadixCache:
             node = node.parent
         return torch.cat(parts[::-1]) if parts else node.pages
 
-    def ssd_match(self, ids: list[int], l1_len: int, block: int, pending: bool = False) -> SsdHit | None:
+    def ssd_match(self, ids: list[int], l1_len: int, block: int, pending: bool = False,
+                  window: tuple[int, int] | None = None) -> SsdHit | None:
         """The deepest resume point on the SSD past `l1_len`: the end of a node
         with a ready tail, every KV block covering [l1_len, that end) ready
         (the tail holds the last partial block). None when there is none.
         Blocks the path still holds in L1 (where eviction dropped a snapshot
         but kept the pages) are left out. With `pending`, objects still queued
-        or being written also count."""
+        or being written also count. With a sliding pool, `window` = (its reach, the window block): the resume point's
+        window blocks (`window_split`) must be ready too."""
         usable = (lambda ref: ref is not None and (ref.ready or ref.nbytes >= 0)) if pending else (lambda ref: ref is not None and ref.ready)
         if self.flushing:
             return None
-        node, pos, path, refs, best, resident = self.root, 0, [], {}, None, 0
+        node, pos, path, refs, wrefs, best, resident = self.root, 0, [], {}, {}, None, 0
         start = cursor = -1  # the KV to read starts past `start`; every block ending before `cursor` is usable
         while pos < len(ids):
             child = node.children.get(ids[pos])
@@ -254,6 +266,7 @@ class RadixCache:
             node = child
             path.append(child)
             refs.update(child.blocks)
+            wrefs.update(child.windows)
             if child.in_l1 and resident == pos - len(child.key):  # L1 nodes are a prefix of any path
                 resident = pos
             if pos <= l1_len:
@@ -265,12 +278,17 @@ class RadixCache:
             while cursor <= whole and usable(refs.get(cursor)):  # each block is checked once, not once per tail
                 cursor += block
             if cursor > whole and usable(child.tail):
-                best = (pos, len(path), child.tail, start, whole)
+                ends = ()
+                if window is not None:
+                    _, first, last = window_split(pos, *window)
+                    ends = range(first, last + 1, window[1])
+                if all(usable(wrefs.get(e)) for e in ends):
+                    best = (pos, len(path), child.tail, start, whole, ends)
         if best is None:
             return None
-        pos, k, tail, start, whole = best
+        pos, k, tail, start, whole, ends = best
         needed = [(end, refs[end]) for end in range((start // block + 1) * block, whole + 1, block)]
-        return SsdHit(pos, path[:k], needed, tail, start)
+        return SsdHit(pos, path[:k], needed, tail, start, [(e, wrefs[e]) for e in ends])
 
     # ---- SSD tier (no-ops without one) ----
     def restore(self, ids: list[int], reserve: int = 0) -> int:
@@ -531,9 +549,10 @@ class RadixCache:
             new_start = len(ids)
         return new_start
 
-    def insert_ssd_path(self, ids: list[int], blocks: dict[int, SsdRef], tail: SsdRef) -> None:
+    def insert_ssd_path(self, ids: list[int], blocks: dict[int, SsdRef], tail: SsdRef,
+                        windows: dict[int, SsdRef] | None = None) -> None:
         """Record a stored prefix at startup: add the path for ids (new nodes
-        SSD-only), put each block ref on the node holding the block's last
+        SSD-only), put each block ref (and window block ref) on the node holding the block's last
         token and the tail on the node ending at len(ids)."""
         node, pos, path = self.root, 0, []
         while pos < len(ids):
@@ -551,11 +570,12 @@ class RadixCache:
                     child = self._split(child, n)
             path.append((pos, child))
             node, pos = child, pos + n
-        for end, ref in blocks.items():
-            for start, n in path:
-                if start < end <= start + len(n.key):
-                    n.blocks.setdefault(end, ref)
-                    break
+        for refs, owned in ((blocks, "blocks"), (windows or {}, "windows")):
+            for end, ref in refs.items():
+                for start, n in path:
+                    if start < end <= start + len(n.key):
+                        getattr(n, owned).setdefault(end, ref)
+                        break
         if node is not self.root and node.tail is None:
             node.tail = tail
 
@@ -567,10 +587,12 @@ class RadixCache:
                     lock_ref=node.lock_ref, last_access=node.last_access)
         if node.page_ids is not None:
             head.page_ids, node.page_ids = node.page_ids[:n], node.page_ids[n:]
-        if node.blocks:
+        if node.blocks or node.windows:
             cut = node.parent.depth + n
             head.blocks = {end: ref for end, ref in node.blocks.items() if end <= cut}
             node.blocks = {end: ref for end, ref in node.blocks.items() if end > cut}
+            head.windows = {end: ref for end, ref in node.windows.items() if end <= cut}
+            node.windows = {end: ref for end, ref in node.windows.items() if end > cut}
         node.key = node.key[n:]
         if node.pages is not None:
             node.pages = node.pages[n:]
@@ -712,21 +734,55 @@ class RadixCache:
             stack.extend(c for c in n.children.values() if c.in_l1 or not l1_only)
             yield n
 
-    def ssd_candidate(self, unusable: bool = False, resident: bool = False, skip: Node | None = None) -> Node | None:
+    @staticmethod
+    def windows_in_use(node: Node, window: int) -> bool:
+        """Whether any descendant within `window` tokens of `node`'s end is SSD-only or has a stored tail, so its
+        window may still read `node.windows`."""
+        if not window or not node.children:
+            return False
+        stack = [(c, len(c.key)) for c in node.children.values()]
+        while stack:
+            m, dist = stack.pop()
+            if dist >= window:
+                continue
+            if not m.in_l1 or (m.tail is not None and m.tail.nbytes >= 0):
+                return True
+            for c in m.children.values():
+                stack.append((c, dist + len(c.key)))
+        return False
+
+    @staticmethod
+    def _window_usable(node: Node, window: tuple[int, int]) -> bool:
+        """Whether every window object for `node`'s end has a live ref (ready or in flight) on its path."""
+        end = node.depth
+        _, first, last = window_split(end, *window)
+        if first > last:
+            return True
+        wrefs, cur, pos = {}, node, end
+        while cur.parent is not None and pos >= first:
+            wrefs.update(cur.windows)
+            pos -= len(cur.key)
+            cur = cur.parent
+        return all((ref := wrefs.get(e)) is not None and ref.nbytes >= 0 for e in range(first, last + 1, window[1]))
+
+    def ssd_candidate(self, unusable: bool = False, resident: bool = False, skip: Node | None = None,
+                      window: tuple[int, int] | None = None) -> Node | None:
         """The least recently used node: an SSD-only leaf (with `unusable`, only
-        one whose tail is missing or failed), or with `resident` an L1 node with
+        one whose tail or a window object of its window is missing or failed), or with `resident` an L1 node with
         a ready copy on the SSD, whose copies the budget can delete while the
         node keeps its pages. Never `skip` (the node a restore is reading)."""
         best = None
+        reach = window[0] if window is not None else 0
         for n in self._walk(l1_only=resident):
             if n is skip:
                 continue
             if resident:
-                if not ((n.tail is not None and n.tail.ready) or any(r.ready for r in n.blocks.values())):
+                has_win = any(r.ready for r in n.windows.values()) and not self.windows_in_use(n, reach)
+                if not ((n.tail is not None and n.tail.ready) or any(r.ready for r in n.blocks.values()) or has_win):
                     continue
             elif n.in_l1 or n.children or n.lock_ref:  # locked: a restore is reading it
                 continue
-            if unusable and n.tail is not None and n.tail.nbytes >= 0:
+            if unusable and n.tail is not None and n.tail.nbytes >= 0 and (window is None or self._window_usable(n, window)):
                 continue
             if best is None or n.last_access < best.last_access:
                 best = n
