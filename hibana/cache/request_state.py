@@ -562,9 +562,11 @@ class StateManager:
                 holders += [p for _, p in want]
             if req.reservation is not None:
                 holders += req.reservation.ids
+        unbound = []
         if cache.ssd is not None:
             holders += cache.ssd.window_holders()
-        self.sliding.check(holders)
+            unbound = cache.ssd.window_unbound()
+        self.sliding.check(holders, unbound)
 
 
 def _below(node, ancestor) -> bool:

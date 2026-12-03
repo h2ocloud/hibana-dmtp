@@ -7,7 +7,8 @@ everywhere (requests, the prefix cache, the planned page lists); it holds a wind
 - a running request, for its own pages among its last `window` tokens (`StateManager`, `window_held`);
 - a reservation, for its pages until it is published or rolled back;
 - a prefix-cache snapshot, for the `window` tokens before it, which a resume reads (`radix.RadixCache`);
-- an SSD restore in flight, for the window pages it fills (`ssd.SsdTier`).
+- an SSD restore in flight, for the window pages it fills (`ssd.SsdTier`); those of pages already in the prefix cache
+  stay unbound (`take`) until the restore lands, so a request binding them meanwhile keeps its own copy.
 A window page goes back when its last holder lets go. Every call is strict: binding a bound page, referencing or
 releasing an unbound one, or a full page freed while bound (`KvPool.free_ids`) is an error, not a skip.
 
@@ -79,18 +80,32 @@ class SlidingPool:
 
     def alloc(self, pages: list[int]) -> None:
         """A window page for each full page (none may have one), held once (by the caller)."""
-        if len(pages) > len(self._free):
-            raise MemoryError(f"sliding pool exhausted: need {len(pages)} window pages, {len(self._free)} free")
+        assert not self.any_bound(pages), "a window page for a full page that has one"
+        self.bind(pages, self.take(len(pages)))
+
+    def take(self, n: int) -> list[int]:
+        """n window pages bound to no full page: the caller fills them before it `bind`s them (or `give`s them back),
+        so no reader of a full page ever finds one unfilled."""
+        if n > len(self._free):
+            raise MemoryError(f"sliding pool exhausted: need {n} window pages, {len(self._free)} free")
+        cut = len(self._free) - n
+        got = self._free[cut:]
+        del self._free[cut:]
+        return got
+
+    def give(self, windows: Iterable[int]) -> None:
+        """Window pages from `take` that were never bound."""
+        self._free.extend(windows)
+
+    def bind(self, pages: list[int], windows: list[int]) -> None:
+        """Each full page's window page (from `take`; none may have one), held once (by the caller)."""
         assert not self.any_bound(pages), "a window page for a full page that has one"
         if not pages:
             return
-        cut = len(self._free) - len(pages)
-        got = self._free[cut:]
-        del self._free[cut:]
         of, refs = self._of, self._refs
-        for p, w in zip(pages, got):
+        for p, w in zip(pages, windows):
             of[p], refs[p] = w, 1
-        self._map(pages, got)
+        self._map(pages, windows)
 
     def ref(self, pages: Iterable[int]) -> None:
         """One more holder of each page's window page."""
@@ -141,15 +156,15 @@ class SlidingPool:
         """The window pages of full `pages` (int32, on the device)."""
         return self.map.index_select(0, pages.to(torch.int32))
 
-    def check(self, holders: Iterable[int]) -> None:
-        """Every window page has exactly its holders (one full page per reference) and the free list the rest, and the
-        device map agrees with the host."""
+    def check(self, holders: Iterable[int], unbound: Iterable[int] = ()) -> None:
+        """Every window page has exactly its holders (one full page per reference), is `unbound` (taken, not yet bound)
+        or is free, and the device map agrees with the host."""
         want = Counter(holders)
         live = {p: w for p, w in enumerate(self._of) if w}
         assert set(want) <= set(live), ("a held page without a window page", sorted(set(want) - set(live))[:8])
         bad = [(p, self._refs[p], want[p]) for p in live if self._refs[p] != want[p]]
         assert not bad, ("window references off their holders (page, refs, holders)", bad[:8])
-        owners = Counter(live.values()) + Counter(self._free)
+        owners = Counter(live.values()) + Counter(self._free) + Counter(unbound)
         assert all(c == 1 for c in owners.values()) and set(owners) == set(range(1, self.num_pages)), \
             "a window page with no owner or two"
         if live:

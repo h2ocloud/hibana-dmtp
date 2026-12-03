@@ -143,6 +143,7 @@ class _Restore:
     window: list = field(default_factory=list)  # full pages it gave window pages to (it holds them until `_finish`)
     window_pos: list = field(default_factory=list)  # each one's position, ascending
     window_dst: torch.Tensor | None = None  # their window pages, int64 on the device (the scatters' targets)
+    window_unbound: list = field(default_factory=list)  # (resident page, window page) it fills unbound until `_finish`
     lock_kind = "restore"  # `radix.owner_kind`
 
 
@@ -760,6 +761,10 @@ class SsdTier:
         """The full pages the in-flight restore gave window pages to (one reference each, `StateManager.check`)."""
         return list(self._job.window) if self._job is not None else []
 
+    def window_unbound(self) -> list[int]:
+        """The window pages the in-flight restore fills for resident pages, bound to none yet (`StateManager.check`)."""
+        return [w for _, w in self._job.window_unbound] if self._job is not None else []
+
     def owned_pages(self) -> list[int]:
         """The KV pages the restore in flight fills (`StateManager.check`): neither free nor any node's yet."""
         return list(self._job.page_ids) if self._job is not None else []
@@ -1277,8 +1282,8 @@ class SsdTier:
                         job.plan = self._plan_chunks(job.parts)
                         job.issued = [threading.Event() for _ in job.plan[3]]
             except BaseException:
-                if job.window:
-                    self.sliding.unref(job.window)
+                if self.sliding is not None:
+                    self._release_window(job)
                 if job.page_ids is not None:
                     self.kv_pool.free_ids(job.page_ids)
                 if job.slot >= 0:
@@ -1362,19 +1367,42 @@ class SsdTier:
 
     def _take_window(self, job: "_Restore", hit: SsdHit) -> None:
         """Pin the restored snapshot's whole window until `_finish`: ref resident pages that already have a window page
-        (so an unlocked ancestor snapshot evicted mid-restore cannot drop them) and allocate window pages for the rest."""
+        (so an unlocked ancestor snapshot evicted mid-restore cannot drop them) and take window pages for the rest. The
+        restored pages' are bound now (no one else sees those pages yet); resident pages' stay unbound until `_finish`,
+        since a request may bind its own copy of one meanwhile (`SlidingPool.retain`) and must not read or keep a window
+        page the restore has not filled."""
         lo, resident = self._window_span(hit, job.r)
         full = resident + job.page_ids[max(0, lo - job.l1):]
         already = [p for p in resident if self.sliding.has(p)]
         rows = [i for i, p in enumerate(full) if not self.sliding.has(p)]
-        missing = [full[i] for i in rows]
+        got = self.sliding.take(len(rows))  # the one call that may fail: before any change
+        windows = dict(zip(rows, got))
+        fresh = [i for i in rows if i >= len(resident)]
         if already:
             self.sliding.ref(already)
-        if missing:
-            self.sliding.alloc(missing)
-        job.window = already + missing
+        self.sliding.bind([full[i] for i in fresh], [windows[i] for i in fresh])
+        job.window = already + [full[i] for i in fresh]
+        job.window_unbound = [(full[i], windows[i]) for i in rows if i < len(resident)]
         job.window_pos = [lo + i for i in rows]
-        job.window_dst = upload([self.sliding.page(p) for p in missing], torch.int64, self.device) if missing else None
+        job.window_dst = upload(got, torch.int64, self.device) if rows else None
+
+    def _release_window(self, job: "_Restore") -> None:
+        """Let go of what `_take_window` took, the restore not inserted."""
+        if job.window:
+            self.sliding.unref(job.window)
+            job.window = []
+        if job.window_unbound:
+            self.sliding.give([w for _, w in job.window_unbound])
+            job.window_unbound = []
+
+    def _bind_window(self, job: "_Restore") -> None:
+        """The restore landed: bind the resident pages' window pages it filled, unless a request bound one meanwhile
+        (its own copy of the same tokens), and hold them until the snapshot takes them."""
+        mine = [(p, w) for p, w in job.window_unbound if not self.sliding.has(p)]
+        self.sliding.give([w for p, w in job.window_unbound if self.sliding.has(p)])
+        self.sliding.bind([p for p, _ in mine], [w for _, w in mine])
+        job.window += [p for p, _ in mine]
+        job.window_unbound = []
 
     def _window_parts(self, job: "_Restore", hit: SsdHit) -> list:
         """The window objects to read: those holding a position the job gave a window page (the rest of the window is
@@ -1475,6 +1503,8 @@ class SsdTier:
                 if self.device.type == "cuda":
                     self._staging_free = torch.cuda.Event()
                     self._staging_free.record()  # the next restore's reads wait for this import before refilling it
+                if job.window_unbound:
+                    self._bind_window(job)
                 ids, l1, r = job.ids, job.l1, job.r
                 moved = []
                 new_start = cache.insert(ids[:r], torch.cat([*job.resident, job.pages]),
@@ -1493,9 +1523,8 @@ class SsdTier:
                 self.restore_fails += 1
         finally:
             if not inserted:
-                if job.window:
-                    self.sliding.unref(job.window)
-                    job.window = []
+                if self.sliding is not None:
+                    self._release_window(job)
                 self.kv_pool.free_ids(job.page_ids)
                 self.state_pool.free(job.slot)
             if inserted and keep and not job.orphan:
@@ -1549,9 +1578,8 @@ class SsdTier:
         if job is not None:
             self._drive(job, scatter=False)
             job.future.result()
-            if job.window:
-                self.sliding.unref(job.window)
-                job.window = []
+            if self.sliding is not None:
+                self._release_window(job)
             self.kv_pool.free_ids(job.page_ids)
             self.state_pool.free(job.slot)
             cache.unlock(job.lock)
