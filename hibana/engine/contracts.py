@@ -20,6 +20,9 @@ if TYPE_CHECKING:
 class FeatureRequest:
     final_norm: bool = False
     layers: tuple[int, ...] = ()  # post-block residual stream, before next norm
+    # an attention layer (Inkling: visit) whose queries the forward also returns, as it attends with them:
+    # features["queries"], bf16 [T, heads x head_dim]
+    queries: int | None = None
 
 
 class ForwardResult(TypedDict):

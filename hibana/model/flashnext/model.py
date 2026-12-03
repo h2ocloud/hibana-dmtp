@@ -255,7 +255,12 @@ class FlashNext:
         normed = None
         for i, layer in enumerate(self.layers):
             then = self.layers[i + 1] if i + 1 < len(self.layers) else None
+            tapped = layer.index == ctx.feature_request.queries
+            if tapped:
+                layer.mixer.tap = out.setdefault("features", {})
             hyper, normed = layer.forward(hyper, input_ids, ctx, self.eos, normed, then)
+            if tapped and ctx.mode == "verify" and layer.mixer.signal is not None:
+                layer.mixer.signal()
             if layer.index in ctx.feature_request.layers:
                 if "features" not in out:
                     out["features"] = {}

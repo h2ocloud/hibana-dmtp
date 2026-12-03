@@ -165,7 +165,12 @@ class Qwen38:
             out["layers"] = []
         residual = None
         for layer in self.layers:
+            tapped = layer.index == ctx.feature_request.queries
+            if tapped:
+                layer.mixer.tap = out.setdefault("features", {})
             hidden, residual = layer.forward(hidden, residual, ctx)
+            if tapped and ctx.mode == "verify" and layer.mixer.signal is not None:
+                layer.mixer.signal()
             if layer.index in ctx.feature_request.layers:
                 if "features" not in out:
                     out["features"] = {}
