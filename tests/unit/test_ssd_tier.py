@@ -1427,3 +1427,322 @@ def test_the_scheduler_head_admits_without_a_synchronous_restore_while_another_r
     a = Request(prompt_ids=a_ids, params=SamplingParams(max_new_tokens=4, stop_token_ids=()))
     state.admit(a, a_ids)  # not prefetched: a direct caller's admission
     assert a.prefix_len == len(IDS) and not tier._held
+
+
+# ---- a sliding pool (`KvPool.sliding`): window objects of 64 tokens and the tail's own rows store the window ----
+SSD_WINDOW = 200  # a tail at 549 reads [349, 549): window objects ending 448 and 512, and the tail's 35 + 37 rows
+
+
+def window_engine(tmp_path, pages=4096, window_pages=512):
+    target = dataclasses.replace(TINY, window_layer_ids=(3,), sliding_window=SSD_WINDOW)
+    kv = CpuKvPool(pages, CPU, target=target, window_pages=window_pages)
+    sp = StatePool(8, CPU, target=target)
+    cache = RadixCache(kv, sp, CPU)
+    tier = SsdTier(SsdStore(tmp_path, IDENTITY, block=BLOCK), kv, sp, CPU, 2**30, min_tokens=BLOCK, min_hit=BLOCK,
+                   chunk_bytes=ssd.CHUNK_BYTES)
+    cache.ssd = tier
+    return cache, tier, kv, sp
+
+
+def window_layers(kv, pages):
+    """(pool, rows) of every layer's K and V for full `pages`: the KV pool's by page, the sliding pool's by the window
+    pages of the last `SSD_WINDOW`."""
+    window = kv.sliding.map_pages(pages[-SSD_WINDOW:]).long()
+    return ([(pool, pages.long()) for lid in kv.layer_ids for pool in (kv.k[lid], kv.v[lid])]
+            + [(pool, window) for lid in sorted(kv.sliding.layers) for pool in kv.sliding.cache(lid)])
+
+
+def window_release(cache, tier, kv, sp, ids, seed):
+    """A finished request's sequence into the tree with a snapshot at its end, its K/V and window random: what the
+    request held (its last window's window pages) goes to the snapshot. Returns the snapshot's bytes."""
+    pages, page_ids = kv.alloc_with_ids(len(ids))
+    slot = sp.alloc()
+    kv.sliding.alloc(page_ids[-SSD_WINDOW:])
+    g = torch.Generator().manual_seed(seed)
+    for pool, rows in window_layers(kv, pages):
+        pool.view(torch.uint8)[rows] = torch.randint(0, 120, (len(rows), *pool.shape[1:]), generator=g, dtype=torch.uint8)
+    sp.conv_all[:, slot] = torch.randn(sp.conv_all[:, slot].shape, generator=g).to(torch.bfloat16)
+    cache.insert(ids, pages, snaps({len(ids): slot}, spare=True), page_ids=page_ids)
+    kv.sliding.unref(page_ids[-SSD_WINDOW:])
+    tier.backup(cache, ids, (len(ids),))
+    return window_bytes(cache, kv, sp, ids)
+
+
+def window_bytes(cache, kv, sp, ids):
+    m = cache.match(ids, touch=False)
+    assert m.length == len(ids)
+    return [pool[rows].view(torch.uint8).clone() for pool, rows in window_layers(kv, m.pages)] + [sp.conv_all[:, m.snapshot_slot].clone()]
+
+
+def window_check(cache, kv, others=()):
+    kv.sliding.check(cache.window_holders() + cache.ssd.window_holders() + list(others), cache.ssd.window_unbound())
+
+
+def test_a_tail_restores_its_snapshots_window_byte_exact(tmp_path):
+    cache, tier, kv, sp = window_engine(tmp_path)
+    free = kv.sliding.num_pages - 1
+    before = window_release(cache, tier, kv, sp, IDS, seed=3)
+    window_check(cache, kv)
+    assert kv.sliding.free_count == free - SSD_WINDOW
+    settle(cache, tier)
+    evict_all(cache, kv)
+    settle(cache, tier)
+    assert cache.cached_tokens == 0 and kv.sliding.free_count == free  # demoted: its window went too
+    assert tier.restore(cache, IDS + [7]) == len(IDS)
+    window_check(cache, kv)
+    assert kv.sliding.free_count == free - SSD_WINDOW
+    assert same(window_bytes(cache, kv, sp, IDS), before)
+
+
+def test_a_restore_gives_resident_pages_their_window_back(tmp_path):
+    """Slot pressure took the snapshot and kept the pages (its window pages went with it): a restore reads only the
+    tail and gives those resident pages window pages again, filled from it."""
+    cache, tier, kv, sp = window_engine(tmp_path)
+    before = window_release(cache, tier, kv, sp, IDS + [5], seed=4)
+    settle(cache, tier)  # the tail is written through
+    node = cache.node_at(IDS + [5])
+    cache.insert(IDS + [5, 6], torch.cat([cache.path_pages(node), kv.alloc(1)]), [])  # keeps the node interior
+    drop_snapshot(cache, sp, node)
+    assert kv.sliding.free_count == kv.sliding.num_pages - 1 and cache.match(IDS + [5, 9]).length == 0
+    assert tier.restore(cache, IDS + [5, 9]) == len(IDS) + 1
+    window_check(cache, kv)
+    assert same(window_bytes(cache, kv, sp, IDS + [5]), before)
+
+
+def test_a_restore_without_window_room_evicts_nothing_for_its_pages(tmp_path):
+    """A is on the SSD alone; B is in L1 with its tail stored and no snapshot, so its pages are what A's restore would
+    evict, and they hold no window pages. With the sliding pool held elsewhere, the restore gives up before it evicts B."""
+    cache, tier, kv, sp = window_engine(tmp_path, pages=2 * len(IDS) + 200)
+    window_release(cache, tier, kv, sp, IDS, seed=5)
+    settle(cache, tier)
+    evict_all(cache, kv)
+    settle(cache, tier)
+    b = list(range(5000, 5000 + len(IDS)))
+    window_release(cache, tier, kv, sp, b, seed=6)
+    settle(cache, tier)
+    drop_snapshot(cache, sp, cache.node_at(b))
+    _, held = kv.alloc_with_ids(kv.free_count - 100)  # what other requests hold: pages, and window pages from them
+    kv.sliding.alloc(held[:kv.sliding.free_count - 10])
+    cached, free = cache.cached_tokens, kv.free_count
+    assert free < len(IDS) < free + cached and kv.sliding.free_count < SSD_WINDOW  # the restore would evict B, and fail
+    assert tier.restore(cache, IDS + [7]) == 0
+    assert cache.cached_tokens == cached and kv.free_count == free and cache.node_at(b).in_l1
+    window_check(cache, kv, held[:kv.sliding.num_pages - 11])
+
+
+def window_turn(cache, tier, kv, sp, ids, more, seed):
+    """A short turn on a stored prefix: `more` tokens past `ids` (the tree's), their K/V and window rows random, a
+    snapshot at the end, backed up. Returns the new sequence and its snapshot's bytes."""
+    node = cache.node_at(ids)
+    _, new = kv.alloc_with_ids(len(more))
+    kv.sliding.alloc(new)
+    seq, pages = ids + more, torch.cat([cache.path_pages(node), torch.tensor(new, dtype=torch.int32)])
+    g = torch.Generator().manual_seed(seed)
+    rows = torch.tensor(new, dtype=torch.long)
+    for lid in kv.layer_ids:
+        for pool in (kv.k[lid], kv.v[lid]):
+            pool.view(torch.uint8)[rows] = torch.randint(0, 120, (len(rows), *pool.shape[1:]), generator=g, dtype=torch.uint8)
+    window = kv.sliding.map_pages(torch.tensor(new, dtype=torch.int32)).long()
+    for lid in sorted(kv.sliding.layers):
+        for pool in kv.sliding.cache(lid):
+            pool.view(torch.uint8)[window] = torch.randint(0, 120, (len(window), *pool.shape[1:]), generator=g, dtype=torch.uint8)
+    slot = sp.alloc()
+    sp.conv_all[:, slot] = torch.randn(sp.conv_all[:, slot].shape, generator=g).to(torch.bfloat16)
+    cache.insert(seq, pages, snaps({len(seq): slot}, spare=True), page_ids=[-1] * len(ids) + new)
+    kv.sliding.unref(new)
+    tier.backup(cache, seq, (len(seq),))
+    return seq, window_bytes(cache, kv, sp, seq)
+
+
+def test_a_short_turn_writes_only_its_new_window_objects(tmp_path, monkeypatch):
+    """Two resume points 30 tokens apart share their windows' objects: the second writes only the one ending past the
+    first's last, and both restore byte-exact from the SSD."""
+    cache, tier, kv, sp = window_engine(tmp_path)
+    written = []
+    submit = tier._submit
+    monkeypatch.setattr(tier, "_submit", lambda kind, key, *a, **k: (written.append((kind, a[1] + len(a[2]))), submit(kind, key, *a, **k))[1])
+    first = window_release(cache, tier, kv, sp, IDS, seed=7)
+    settle(cache, tier)
+    assert sorted(e for k, e in written if k == "win") == [448, 512]
+    written.clear()
+    seq, second = window_turn(cache, tier, kv, sp, IDS, list(range(9000, 9030)), seed=8)
+    settle(cache, tier)
+    assert [e for k, e in written if k == "win"] == [576]  # [379, 579): 448 and 512 are stored already
+    evict_all(cache, kv)
+    settle(cache, tier)
+    assert tier.restore(cache, seq + [7]) == len(seq)
+    window_check(cache, kv)
+    assert same(window_bytes(cache, kv, sp, seq), second)
+    evict_all(cache, kv)
+    settle(cache, tier)
+    assert tier.restore(cache, IDS + [5]) == len(IDS)  # the first resume point still has its objects
+    assert same(window_bytes(cache, kv, sp, IDS), first)
+
+
+def test_a_restart_lists_a_tail_only_with_its_window_objects(tmp_path):
+    cache, tier, kv, sp = window_engine(tmp_path)
+    before = window_release(cache, tier, kv, sp, IDS, seed=9)
+    settle(cache, tier)
+    evict_all(cache, kv)
+    settle(cache, tier)
+    cache2, tier2, kv2, sp2 = window_engine(tmp_path)
+    assert tier2.rebuild(cache2) == 1
+    assert tier2.restore(cache2, IDS + [5]) == len(IDS)
+    window_check(cache2, kv2)
+    assert same(window_bytes(cache2, kv2, sp2, IDS), before)
+    cache3, tier3, kv3, sp3 = window_engine(tmp_path)  # a lost window object: the tail is not listed, and goes
+    victim = next(iter(n for n in cache2._walk() if n.windows)).windows
+    tier3.store.delete("win", next(iter(victim.values())).key)
+    tier3.store.wait()
+    assert tier3.rebuild(cache3) == 0
+    tier3.store.wait()  # the store's writers delete the unlisted tail
+    assert not any((tmp_path / "v2").rglob("*.tail"))
+
+
+def test_an_async_restore_pins_resident_window_pages_against_snapshot_eviction(tmp_path):
+    """An async restore reusing resident window pages from an unlocked ancestor snapshot must ref them until `_finish`,
+    or evicting that ancestor snapshot mid-restore drops their window pages before `cache.insert` runs."""
+    cache, tier, kv, sp = window_engine(tmp_path)
+    tier.min_hit = 16  # 30-token extension stays inside SSD_WINDOW=200 so resident window pages overlap
+    window_release(cache, tier, kv, sp, IDS, seed=10)
+    settle(cache, tier)
+    seq, second = window_turn(cache, tier, kv, sp, IDS, list(range(9100, 9130)), seed=11)
+    settle(cache, tier)
+    # Demote only the deeper leaf; the ancestor (`IDS`) stays in L1 with an unlocked snapshot holding its window.
+    cache._evict_leaf(cache.node_at(seq), "kv")
+    settle(cache, tier)
+    assert cache.node_at(IDS).in_l1 and cache.node_at(IDS).snapshot is not None and not cache.node_at(seq).in_l1
+    assert not cache.restore_async(seq + [7])
+    window_check(cache, kv)
+    # Evict the unlocked ancestor snapshot while the restore is in flight.
+    cache.evict(need_slots=sp.num_slots)
+    assert cache.node_at(IDS).snapshot is None
+    window_check(cache, kv)
+    tier._drive(tier._job)
+    tier.step(cache)
+    assert tier._job is None
+    cache.release(seq + [7])
+    window_check(cache, kv)
+    assert same(window_bytes(cache, kv, sp, seq), second)
+
+
+def test_reattaching_an_inflight_tail_rewrites_deleted_window_objects(tmp_path, monkeypatch):
+    """If a prefix is pruned while its tail is still in flight after its window objects already completed and were
+    deleted, re-inserting and reattaching the tail must rewrite the missing window objects."""
+    import threading
+    import time
+    cache, tier, kv, sp = window_engine(tmp_path)
+    before = window_release(cache, tier, kv, sp, IDS, seed=12)
+    node = cache.node_at(IDS)
+    # Drain the KV blocks first so only the window objects and tail are in flight below.
+    settle(cache, tier)
+    tier._discard("tail", node.tail)
+    for ref in node.windows.values():
+        tier._discard("win", ref)
+    node.tail = None
+    node.windows.clear()
+    tier.store.wait()
+    gate = threading.Event()
+    started = threading.Event()
+    real_write = tier.store._write
+
+    def slow_tail(header, tensors, buf):
+        if header.kind == "tail":
+            started.set()
+            gate.wait(timeout=5)
+        return real_write(header, tensors, buf)
+
+    monkeypatch.setattr(tier.store, "_write", slow_tail)
+    assert tier._write_tail(node, len(IDS), wait=True)
+    assert started.wait(timeout=5)
+    # Wait for the window objects (submitted before the tail) to complete while the tail stays blocked.
+    while any(not r.ready for r in node.windows.values()):
+        tier._finish_writes()
+        time.sleep(0.005)
+    # Discard the tail (still in flight -> doomed) and its already-ready window objects (deleted from disk).
+    tail_key = node.tail.key
+    tier._discard("tail", node.tail)
+    for ref in node.windows.values():
+        tier._discard("win", ref)
+    node.tail = None
+    node.windows.clear()
+    assert ("tail", tail_key) in tier.inflight and ("tail", tail_key) in tier.doomed
+    # Reattaching the in-flight tail must rewrite the deleted window objects.
+    assert tier._write_tail(node, len(IDS), wait=True)
+    gate.set()
+    settle(cache, tier)
+    evict_all(cache, kv)
+    settle(cache, tier)
+    assert tier.restore(cache, IDS + [7]) == len(IDS)
+    window_check(cache, kv)
+    assert same(window_bytes(cache, kv, sp, IDS), before)
+
+
+def test_failed_window_write_drops_unusable_leaf_and_budget_trims_unused_resident_windows(tmp_path, monkeypatch):
+    """Unused window objects on L1 nodes are trimmed under disk budget, and an SSD-only leaf whose window object write
+    failed is dropped instead of lingering as an unrestorable zombie."""
+    cache, tier, kv, sp = window_engine(tmp_path)
+    window_release(cache, tier, kv, sp, IDS, seed=13)
+    settle(cache, tier)
+    assert tier.used > 0 and any(n.windows for n in cache._walk(l1_only=True))
+    tier.budget = 0
+    tier.step(cache)
+    settle(cache, tier)
+    assert tier.used == 0 and not any(n.windows for n in cache._walk(l1_only=True))
+
+    # Now fail window writes while letting the tail write succeed: the demoted leaf must be dropped as unusable.
+    cache2, tier2, kv2, sp2 = window_engine(tmp_path / "fail_win")
+    real = tier2.store._write
+    monkeypatch.setattr(tier2.store, "_write", lambda h, t, b: (_ for _ in ()).throw(OSError(28, "No space")) if h.kind == "win" else real(h, t, b))
+    window_release(cache2, tier2, kv2, sp2, IDS, seed=14)
+    node = cache2.node_at(IDS)
+    assert tier2._write_tail(node, len(IDS), wait=True)
+    cache2._demote(node)
+    settle(cache2, tier2)
+    assert cache2.ssd_nodes == 0 and tier2.prefixes == 0 and not cache2.root.children
+
+
+def _recompute(cache, kv, sp, ids, before):
+    """A request that prefilled `ids` again (no snapshot to resume from): its own pages and window, holding the right
+    bytes, inserted with a snapshot at the end, as `StateManager._checkpoint` does."""
+    pages, own = kv.alloc_with_ids(len(ids))
+    kv.sliding.alloc(own[-SSD_WINDOW:])
+    for (pool, rows), want in zip(window_layers(kv, pages), before):
+        pool.view(torch.uint8)[rows] = want
+    moved = []
+    new_start = cache.insert(ids, pages, snaps({len(ids): sp.alloc()}, spare=True), page_ids=own, moved=moved)
+    kv.sliding.unref([p for p in own[-SSD_WINDOW:] if p not in set(moved)])
+    kv.free_ids(own[:new_start])
+
+
+@pytest.mark.parametrize("lose", [False, True])
+def test_a_snapshot_over_a_restore_in_flight_keeps_its_own_window(tmp_path, lose):
+    """A restore reads the window of pages the tree holds without window pages (their snapshot evicted for slots). A
+    request that prefills those tokens again meanwhile and checkpoints there keeps its own window pages: it never
+    reads or keeps one the restore has not filled, whether the restore lands or fails (its window objects lost)."""
+    cache, tier, kv, sp = window_engine(tmp_path)
+    tier.min_hit = 16
+    first = window_release(cache, tier, kv, sp, IDS, seed=10)
+    settle(cache, tier)
+    seq, _ = window_turn(cache, tier, kv, sp, IDS, list(range(9100, 9130)), seed=11)
+    settle(cache, tier)
+    cache._evict_leaf(cache.node_at(seq), "kv")
+    settle(cache, tier)
+    drop_snapshot(cache, sp, cache.node_at(IDS))  # slot pressure: IDS keeps its pages, without window pages
+    assert not any(kv.sliding.has(p) for p in cache.path_pages(cache.node_at(IDS)).tolist())
+    if lose:  # the window objects are gone from the drive behind the tree's back: the restore's read fails
+        for n in list(cache._walk()):
+            for ref in n.windows.values():
+                tier.store.delete("win", ref.key)
+        tier.store.wait()
+    assert not cache.restore_async(seq + [7]) and tier._job is not None
+    _recompute(cache, kv, sp, IDS, first[:-1])
+    window_check(cache, kv)
+    got = window_bytes(cache, kv, sp, IDS)
+    assert all(torch.equal(a, b) for a, b in zip(got[2:-1], first[2:-1])), "the snapshot reads the restore's unfilled window"
+    tier._drive(tier._job)
+    tier.step(cache)
+    assert tier._job is None and bool(tier.restore_fails) == lose
+    window_check(cache, kv)
+    got = window_bytes(cache, kv, sp, IDS)
+    assert all(torch.equal(a, b) for a, b in zip(got[2:-1], first[2:-1]))

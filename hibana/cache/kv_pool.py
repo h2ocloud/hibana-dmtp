@@ -8,6 +8,10 @@ archive/bench-pre-split-2026-10-04): page 16 would leave decode attention unchan
 save about 0.45 ms (batch one) to 1.1 ms (batch four) of 16-row verify
 attention per round at 10K context, under 1% of the round, so the
 token-granular cache stays.
+
+A target's sliding-window layers (`Target.window_layer_ids`) keep their K/V apart, in `sliding` (`sliding_pool.py`):
+`layer_ids`, `k` and `v` here are the full layers' alone, and a full page freed while it holds a window page is an
+error.
 """
 
 from __future__ import annotations
@@ -16,20 +20,26 @@ from array import array
 
 import torch
 
+from hibana.cache.sliding_pool import SlidingPool
 from hibana.target import DEFAULT_TARGET, Target
 
 KV_DTYPE = torch.float8_e4m3fn
 
 
 class KvPool:
+    sliding: SlidingPool | None = None  # the sliding-window layers' pool (class default: test doubles skip __init__)
+
     def __init__(self, num_pages: int, device: torch.device, page_size: int = 1, layer_ids: list[int] | None = None, dtype: torch.dtype = KV_DTYPE,
-                 target: Target | None = None, padding_rows: int = 0, rounding: tuple | None = None, nvfp4: bool = False):
+                 target: Target | None = None, padding_rows: int = 0, rounding: tuple | None = None, nvfp4: bool = False,
+                 window_pages: int = 0):
         """rounding: (key, value) functions every write passes K and V through (an accuracy screen of a smaller
         format in a wider pool, `kernels/kv_fp4.SIMULATED`). nvfp4: K and V as NVFP4 (`HIBANA_KV_FORMAT=nvfp4`): two
         E2M1 codes a byte, [pages, page_size, heads, head_dim / 2] uint8, and an E4M3 scale per 16 values, a page
         aux row per layer (`k_sf.<layer>`, `v_sf.<layer>`: the prefix cache and the SSD tier carry them with the
         page); FlashInfer writes them (`nvfp4_quantize_append_paged_kv_cache_with_slot_mapping`, global scale 1, the
-        arithmetic of `kernels/kv_fp4.nvfp4_round`) and its fa2 attention reads them (`scales`)."""
+        arithmetic of `kernels/kv_fp4.nvfp4_round`) and its fa2 attention reads them (`scales`). window_pages: a
+        target with sliding-window layers keeps theirs in a `SlidingPool` of that many window pages (`sliding`); the
+        layers here are the rest."""
         self.rounding = rounding
         self.nvfp4 = nvfp4
         if nvfp4:
@@ -42,10 +52,18 @@ class KvPool:
         self.device = device
         self.dtype = dtype
         self.num_kv_heads, self.head_dim = self.target.num_kv_heads, self.target.head_dim
-        self.layer_ids = layer_ids if layer_ids is not None else list(self.target.attention_layer_ids)
+        layer_ids = layer_ids if layer_ids is not None else list(self.target.attention_layer_ids)
         # Write-only pages past the allocatable ones, one per padded row of a CUDA graph (`padding_pages`).
         self.padding_rows = padding_rows
         self.padding_pages = torch.arange(num_pages, num_pages + padding_rows, dtype=torch.int32, device=device)
+        if window_pages:
+            if nvfp4 or page_size != 1 or not self.target.window_layer_ids:
+                raise ValueError("a sliding pool needs sliding-window layers, FP8 or BF16 pages and one token a page")
+            window = [i for i in layer_ids if i in self.target.window_layer_ids]
+            self.sliding = SlidingPool(window_pages, num_pages, self.target.sliding_window, window, device, self.num_kv_heads,
+                                       self.head_dim, dtype, padding_rows, rounding)
+            layer_ids = [i for i in layer_ids if i not in self.sliding.layers]
+        self.layer_ids = layer_ids
         shape = (num_pages + padding_rows, page_size, self.num_kv_heads, self.head_dim // 2 if nvfp4 else self.head_dim)
         self.k = {i: torch.zeros(shape, dtype=dtype, device=device) for i in self.layer_ids}
         self.v = {i: torch.zeros(shape, dtype=dtype, device=device) for i in self.layer_ids}
@@ -112,9 +130,10 @@ class KvPool:
         return host.to(self.device, non_blocking=True), pages
 
     def free(self, pages: torch.Tensor) -> None:
-        self._free.extend(pages.tolist())
+        self.free_ids(pages.tolist())
 
     def free_ids(self, pages: list[int]) -> None:
+        assert self.sliding is None or not self.sliding.any_bound(pages), "a full page freed while it holds a window page"
         self._free.extend(pages)
 
     def write(self, layer_id: int, pages: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> None:

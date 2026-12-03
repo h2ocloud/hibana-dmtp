@@ -115,6 +115,10 @@ class Target:
     # How the chat API frames a conversation: "qwen" (<think> and <tool_call> text tags) or "inkling" (message and
     # content tokens; api/parsers/inkling.py).
     chat_format: str = "qwen"
+    # Attention layers that attend only the last `sliding_window` keys (the query's own included): their K/V live in a
+    # pool of their own that keeps only the windows still needed (`KvPool`).
+    window_layer_ids: tuple[int, ...] = ()
+    sliding_window: int = 0
 
     def __post_init__(self):
         if len(self.layer_types) != self.num_layers or any(t not in ("full_attention", "linear_attention", "moe") for t in self.layer_types):
@@ -151,6 +155,13 @@ class Target:
     def kv_bytes_per_token(self) -> int:
         kv = 2 * self.num_kv_heads * self.head_dim * self.kv_bytes_per_element * len(self.attention_layer_ids)
         return kv + self.index_bytes_per_token
+
+    def split_kv_bytes(self, element_bytes: int | None = None) -> tuple[int, int]:
+        """(full, window) K/V bytes a token holds with the window layers in their own pool: the full layers' with the
+        index keys, and the window layers'. `element_bytes` defaults to the FP8 pool's."""
+        per_layer = 2 * self.num_kv_heads * self.head_dim * (element_bytes or self.kv_bytes_per_element)
+        window = per_layer * len(self.window_layer_ids)
+        return per_layer * len(self.attention_layer_ids) - window + self.index_bytes_per_token, window
 
     @property
     def nvfp4_kv_bytes_per_token(self) -> int:
@@ -419,6 +430,7 @@ def _inkling() -> Target:
         kv_formats=("fp8", "sim-bf16"),  # sim-bf16: the checkpoint's own unquantized cache
         slot_state_bytes=c.CONV_STATE_BYTES, chat_format="inkling", w3_repo=c.W3_REPO, w3_revision=c.W3_REVISION,
         draft_pins=tuple((name, *pin) for name, pin in c.DRAFT_PINS.items()),
+        window_layer_ids=tuple(v for v, (layer, _) in enumerate(c.VISITS) if layer in c.LOCAL_LAYERS), sliding_window=c.SLIDING_WINDOW,
     )
 
 

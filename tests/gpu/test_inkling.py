@@ -1,6 +1,8 @@
 """Inkling's decode and prefill kernels against the layer in PyTorch operators, on random weights under the
 checkpoint's names, and the engine's decode against a prefill of the same tokens on the pinned checkpoint."""
 
+import contextlib
+import dataclasses
 import gc
 
 import pytest
@@ -86,6 +88,19 @@ def load():
     gc.collect()
     torch.cuda.empty_cache()
     return load_model(INKLING, snap, log=None)
+
+
+@contextlib.contextmanager
+def window_pool(model, on: bool):
+    """With `on` False, the model's target without window layers: its sliding visits' K/V in the full pool, as one pool
+    for all 48 visits (the baseline the window pool must match)."""
+    target = model.target
+    if not on:
+        model.target = dataclasses.replace(target, window_layer_ids=())
+    try:
+        yield
+    finally:
+        model.target = target
 
 
 def cosine(a, b) -> float:
@@ -580,12 +595,14 @@ def test_draft_rounds_emit_what_a_prefill_predicts(proposer, depth):
         engine_config.install(before)
 
 
+@pytest.mark.parametrize("on", [False, True], ids=["one-pool", "window-pool"])
 @pytest.mark.parametrize("proposer", ["dspark", "dflash2"])
-def test_ssd_resume_matches_a_resume_from_memory(tmp_path, proposer):
+def test_ssd_resume_matches_a_resume_from_memory(tmp_path, proposer, on):
     """On the pinned checkpoint with a drafter: a prefix the SSD tier stored and restored gives back what memory held
     (each visit's K/V, its convolution windows, DSpark's context rows or DFlash2's feature window) and resumes at the
     same point to the same tokens, bit for bit, as a resume from the GPU prefix cache; DFlash2 resumes drafting
-    from the window it kept with the prefix in both."""
+    from the window it kept with the prefix in both. With the window pool (`window_pool`) the sliding visits' K/V of
+    the window before the resume point come back from the tail."""
     from hibana.engine import config as engine_config
     from hibana.engine.executor import Executor
     from hibana.engine.sampler import SamplingParams
@@ -594,7 +611,9 @@ def test_ssd_resume_matches_a_resume_from_memory(tmp_path, proposer):
                                          ssd_block_tokens=64))
     try:
         model = load()
-        ex = Executor(model, num_pages=8192, num_slots=8, max_batch=1, log=None)
+        with window_pool(model, on):
+            ex = Executor(model, num_pages=8192, num_slots=8, max_batch=1, log=None)
+        assert (ex.kv_pool.sliding is not None) == on
         ex.enable_spec(7, proposer=proposer, state_strategy="snapshots")
         ex.capture_graphs(log=None)
         ex.enable_ssd_tier()
@@ -631,8 +650,12 @@ def test_ssd_resume_matches_a_resume_from_memory(tmp_path, proposer):
             rows, kvp = m.pages[:n].long(), ex.kv_pool
             tensors = {f"pool.{k}": t[m.snapshot.slot].clone() for k, t in ex.state_pool.aux.items()}
             tensors.update({f"paux.{k}": t.index_select(0, rows).clone() for k, t in kvp.page_aux.items()})
-            tensors.update({f"kv.{lid}.{s}": pool.index_select(0, rows).clone() for lid in kvp.layer_ids
-                            for s, pool in (("k", kvp.k[lid]), ("v", kvp.v[lid]))})
+            tensors.update({f"kv.{lid}.{s}": pool.index_select(0, rows).clone()
+                            for lid in kvp.layer_ids for s, pool in (("k", kvp.k[lid]), ("v", kvp.v[lid]))})
+            if kvp.sliding is not None:  # the window before the resume point
+                window = kvp.sliding.map_pages(m.pages[-c.SLIDING_WINDOW:]).long()
+                tensors.update({f"win.{lid}.{s}": pool.index_select(0, window).clone() for lid in sorted(kvp.sliding.layers)
+                                for s, pool in zip("kv", kvp.sliding.cache(lid))})
             return tensors
 
         run()
@@ -658,6 +681,74 @@ def test_ssd_resume_matches_a_resume_from_memory(tmp_path, proposer):
         ex.flush_cache()
     finally:
         engine_config.install(before)
+
+
+@pytest.mark.parametrize("proposer", [None, "dflash2"])
+def test_window_pool_serves_what_the_shared_pool_does(proposer):
+    """On the pinned checkpoint: with the sliding-window visits' K/V in a pool of their own (`window_pool`) the
+    engine serves bit for bit what it serves with one pool: two requests past the 1,024-key window, prefilled in
+    chunks and decoded together (with DFlash2: verified rounds), then a follow-up that resumes from the first one's
+    reply end in the prefix cache. Same logits, tokens and resume points; the pool's references hold every step."""
+    from hibana.benchmark_workloads import CODE_QUESTION, frozen_source
+    from hibana.engine import config as engine_config
+    from hibana.engine.executor import Executor
+    from hibana.engine.sampler import SamplingParams
+    before = engine_config.current()
+    model = load()
+    source = frozen_source()
+    prompts = [chat_ids(f"Here is inference-engine source:\n{source}\n{CODE_QUESTION}"),
+               chat_ids("Summarize what this code does, then list its bugs:\n" + "\n".join(source.splitlines()[::-1]))]
+    assert all(len(ids) > c.SLIDING_WINDOW + 700 for ids in prompts)
+    spec = {} if proposer is None else dict(spec="7", proposer=proposer, spec_depths="1:7,2:7")
+
+    def serve(on: bool):
+        engine_config.install(before.replace(**spec))
+        with window_pool(model, on):
+            ex = Executor(model, num_pages=16384, num_slots=12, max_batch=2, log=None)
+        try:
+            assert (ex.kv_pool.sliding is not None) == on
+            pools = [ex.kv_pool] + ([ex.kv_pool.sliding] if on else [])
+            assert all(t.dtype == torch.float8_e4m3fn for pool in pools for t in (*pool.k.values(), *pool.v.values()))  # FP8 K/V
+            if proposer is not None:
+                ex.enable_spec(7, proposer=proposer, state_strategy="snapshots")
+            ex.capture_graphs(log=None)
+            logits, sample = [], ex.sampler.sample
+            ex.sampler.sample = lambda rows, *a, **k: (logits.append(rows.float().cpu()), sample(rows, *a, **k))[1]
+            params = SamplingParams(max_new_tokens=160, temperature=0.0, ignore_eos=True)
+            reqs = [ex.admit(ids, params) for ids in prompts]
+            while not all(r.prefill_done for r in reqs):
+                ex.prefill_batch([(r, min(700, r.prefill_len - r.prefill_pos)) for r in reqs if not r.prefill_done])
+                ex.state.check()
+            while not all(r.finished for r in reqs):
+                ex.decode_step([r for r in reqs if not r.finished])
+                ex.state.check()
+            outs = [list(r.output_ids) for r in reqs]
+            rounds = sum(r.spec_rounds for r in reqs)
+            for r in reqs:
+                ex.release(r)
+            follow = ex.admit(prompts[0] + outs[0] + chat_ids("Now make it twice as fast."), dataclasses.replace(params, max_new_tokens=48))
+            resumed = follow.prefix_len
+            ex.prefill(follow)
+            while not follow.finished:
+                ex.decode_step([follow])
+                ex.state.check()
+            outs.append(list(follow.output_ids))
+            ex.release(follow)
+            ex.state.check()
+            return outs, resumed, logits, rounds
+        finally:
+            ex.flush_cache()
+            del ex
+            gc.collect()
+            torch.cuda.empty_cache()
+            engine_config.install(before)
+
+    shared, pooled = serve(False), serve(True)
+    assert shared[1] > len(prompts[0]) and pooled[1] == shared[1], "the follow-up resumes at the first reply's end"
+    assert pooled[0] == shared[0]
+    assert pooled[2] and len(pooled[2]) == len(shared[2]) and all(torch.equal(a, b) for a, b in zip(pooled[2], shared[2]))
+    assert pooled[3] == shared[3] and (proposer is None) == (pooled[3] == 0)
+    print(f"\n{proposer}: {sum(map(len, pooled[0]))} tokens, {len(pooled[2])} logit rows, {pooled[3]} rounds, resumed at {pooled[1]}")
 
 
 def test_a_row_alone_matches_it_beside_another(monkeypatch):

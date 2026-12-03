@@ -123,6 +123,8 @@ def run(ex, ids, output: Path):
     assert ex.spec is None and ex.cache is not None
     if ex.state_pool.window is not None:
         raise ValueError("the cache trace compares FP32 states; run it with HIBANA_SSM_STATE=fp32")
+    if ex.kv_pool.sliding is not None:
+        raise ValueError("the cache trace restores K/V by full page; a target with a sliding pool keeps more")
     params = SamplingParams(max_new_tokens=1)
     traces, results, owned = {}, {}, []
     def request(tokens):

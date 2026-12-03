@@ -55,13 +55,18 @@ visit to its layer and pass): a visit is what holds per-request state.
 
 ## State
 
-- **K/V.** Every visit writes its own K/V, so the KV pool has 48 layers of one geometry: 96 KiB a token in FP8
-  (the accuracy screen's `HIBANA_KV_FORMAT=sim-bf16` keeps it in BF16, for parity checks). Sliding-window visits keep their K/V for
-  the whole prompt too, though they read the last 1,024 tokens: a cached prefix then resumes at any position.
+- **K/V.** Every visit writes its own K/V in FP8 (the accuracy screen's `HIBANA_KV_FORMAT=sim-bf16` keeps it in BF16,
+  for parity checks). The 8 full-attention visits keep it for every token in the KV pool. The 40 sliding-window
+  visits read only the last 1,024 tokens, so they keep theirs in a sliding pool of their own (`cache/sliding_pool.py`,
+  `Target.window_layer_ids`): a running request holds its last 1,024 tokens there and a cached prefix's snapshot the
+  1,024 before it, which a resume reads; the rest goes back. A token's page in the KV pool stays its identity, and a
+  forward maps its page lists to window pages once (`kernels/inkling_attention.window_indices`).
 - **Convolution windows.** A visit's four streams keep their last three inputs: 1.83 MiB a slot
   (`StatePool` aux `inkling_conv`, `Target.slot_state_bytes`), snapshotted like a recurrent state.
-- **The SSD tier** stores a prefix's K/V with its pages' other rows (DSpark's context) and its snapshot's convolution
-  windows, as it stores a recurrent state; a resume from the SSD matches one from memory bit for bit.
+- **The SSD tier** stores a prefix's full-layer K/V with its pages' other rows (DSpark's context), its snapshot's
+  convolution windows (as it stores a recurrent state), and the sliding pool's K/V of the 1,024 tokens before the
+  snapshot as shared 64-token window objects (plus any unaligned head/trail rows in the tail); a resume from the SSD
+  matches one from memory bit for bit.
 
 ## Arithmetic
 

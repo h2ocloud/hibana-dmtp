@@ -7,12 +7,17 @@ chunk end, then the prompt's last chunk end), and ended at release, retraction o
 new node before it unlocks the old one. A running request owns no private snapshot between steps, and the tree holds at
 most one of its spare chunk ends: the next checkpoint frees the one before.
 """
+import dataclasses
 import random
 
 import pytest
 
+from hibana.cache.kv_pool import KvPool
+from hibana.cache.request_state import StateManager
 from hibana.engine.sampler import SamplingParams
-from tests.unit.test_resume_under_slot_pressure import depth, draw, harness, locked, run_turn
+from hibana.target import FLASHNEXT
+from tests.unit.test_resume_under_slot_pressure import (CPU, CountingCache, HostKvPool, conversation, depth, draw, harness,
+                                                        locked, run_turn)
 
 PARAMS = SamplingParams(max_new_tokens=24, ignore_eos=True)
 
@@ -178,3 +183,133 @@ def test_each_agent_turn_resumes_at_the_previous_turns_message_boundary_or_last_
     assert all(t.drafter == "hit" and t.kept and t.drafted and t.state_exact for t in turns[1:])
     assert (h.proposer.cache_hits, h.proposer.cache_fallbacks) == (len(turns) - 1, 0)
     assert not cache.locks()
+
+
+# ---- the sliding pool (`KvPool.sliding`): a running request holds the window pages of its own last `window` tokens,
+# a snapshot in the tree those of the `window` tokens before it, and nothing else holds one
+WINDOW = 300
+
+
+class WindowHostPool(HostKvPool):
+    """`HostKvPool` with a sliding pool (its allocator alone: the stubs keep no K/V); counts the window pages moved."""
+
+    def __init__(self, num_pages, on_free, window_pages):
+        target = dataclasses.replace(FLASHNEXT, window_layer_ids=(0,), sliding_window=WINDOW)
+        KvPool.__init__(self, num_pages, CPU, layer_ids=[], target=target, window_pages=window_pages)
+        self.on_free = on_free
+        self.moves = 0
+        retain = self.sliding.retain
+
+        def counted(pages, donor=None):
+            moved = retain(pages, donor)
+            self.moves += len(moved)
+            return moved
+        self.sliding.retain = counted
+
+
+def windowed(slots, max_batch, window_pages):
+    """The harness with a window pool, its holders checked after every decode step too (prefill steps check already)."""
+    h = harness(slots=slots, max_batch=max_batch)
+    ex = h.ex
+    ex.kv_pool = WindowHostPool(ex.kv_pool.num_pages, h.head.freed, window_pages)
+    ex.state = StateManager(ex.kv_pool, ex.state_pool, CountingCache(ex.kv_pool, ex.state_pool, CPU))
+    h.proposer.radix = ex.cache
+    step = ex.decode_step
+
+    def checked(reqs):
+        out = step(reqs)
+        ex.state.check()
+        return out
+    ex.decode_step = checked
+    return h
+
+
+def window_turns(h, seed, n=6):
+    return [run_turn(h, prompt, out=400) for prompt in conversation(seed, turns=n, reply=500, tools=(1500, 300, 2500))]
+
+
+def test_window_pool_resumes_where_the_shared_pool_does():
+    plain = [t.resume for t in window_turns(harness(slots=24, max_batch=4), "conv")]
+    h = windowed(slots=24, max_batch=4, window_pages=24 * WINDOW + 8192)
+    assert [t.resume for t in window_turns(h, "conv")] == plain and any(plain[1:])
+    sliding = h.ex.kv_pool.sliding
+    assert sliding.free_count == sliding.num_pages - 1 - len(set(h.ex.cache.window_holders()))  # the tree's alone
+    h.ex.flush_cache()
+    h.ex.state.check()
+    assert sliding.free_count == sliding.num_pages - 1
+
+
+def test_a_branching_point_takes_the_requests_window_pages():
+    """B shares A's first 2,000 tokens, where A left no snapshot: B prefills them again, snapshots at the branching
+    point, and its copies of the window before it become the tree's; C then resumes there."""
+    h = windowed(slots=24, max_batch=4, window_pages=24 * WINDOW + 8192)
+    rng = random.Random("branch")
+    a = draw(rng, 3000)
+    run_turn(h, a)
+    assert run_turn(h, a[:2000] + draw(rng, 900)).resume == 0 and h.ex.kv_pool.moves >= WINDOW - 64
+    assert 2000 - 64 < run_turn(h, a[:2000] + draw(rng, 400)).resume <= 2000
+    h.ex.state.check()
+
+
+def test_window_pressure_takes_unlocked_snapshots():
+    h = windowed(slots=24, max_batch=4, window_pages=8192 + 2 * WINDOW + 64 + 1)  # one solo chunk, a lock and a window
+    rng = random.Random("pressure")
+    prompts = [draw(rng, 7000) for _ in range(8)]  # fresh prompts: each prefills one 7,000-token chunk
+    for prompt in prompts:
+        run_turn(h, prompt)
+    assert h.ex.cache.evicted["window", True] + h.ex.cache.evicted["window", False] > 0
+    assert run_turn(h, prompts[-1] + draw(rng, 100)).resume > 6900  # the last one's snapshots stayed
+    h.ex.state.check()
+
+
+def test_window_pages_through_batched_prefill_a_failed_forward_and_retraction():
+    """Four requests share a prefix and prefill in batched chunks; a forward that fails gives back the window pages
+    its chunks took on every row; one request is retracted mid-decode and resumes at its last checkpoint."""
+    h = windowed(slots=32, max_batch=4, window_pages=32 * WINDOW + 8192)
+    ex = h.ex
+    params = SamplingParams(max_new_tokens=350, ignore_eos=True)
+    rng = random.Random("retract")
+    shared = draw(rng, 2500)
+    run_turn(h, shared + draw(rng, 50))
+    reqs = [ex.admit(shared + draw(rng, 700 + 300 * i), params) for i in range(4)]
+    assert all(r.prefix_len > 2000 for r in reqs)
+    forward = ex.model.forward
+    ex.model.forward = lambda *a, **k: (_ for _ in ()).throw(MemoryError("a failed forward"))
+    with pytest.raises(MemoryError):
+        ex.prefill_batch([(r, 512) for r in reqs])
+    ex.model.forward = forward
+    ex.state.check()
+    while not all(r.prefill_done for r in reqs):
+        ex.prefill_batch([(r, min(512, r.prefill_len - r.prefill_pos)) for r in reqs if not r.prefill_done])
+    for _ in range(5):
+        ex.decode_step(reqs)
+    victim = reqs[1]
+    ex.retract(victim)
+    ex.state.check()
+    ex.admit(victim.prompt_ids, victim.params, victim)
+    assert victim.prefix_len > 2000
+    while not victim.prefill_done:
+        ex.prefill(victim, max_tokens=512)
+    while not all(r.finished for r in reqs):
+        ex.decode_step([r for r in reqs if not r.finished])
+    for r in reqs:
+        assert r.output_ids[-1] == 7
+        ex.release(r)
+    ex.state.check()
+
+
+def test_a_window_page_released_or_freed_out_of_turn_is_an_error():
+    """Every holder lets go explicitly: freeing a full page that still holds a window page, releasing one without a
+    window page or binding one twice fails at once instead of leaking or skipping."""
+    pool = WindowHostPool(64, lambda pages: None, window_pages=16)
+    _, pages = pool.alloc_with_ids(3)
+    pool.sliding.alloc(pages)
+    with pytest.raises(AssertionError, match="freed while it holds"):
+        pool.free_ids(pages[:1])
+    with pytest.raises(AssertionError, match="has one"):
+        pool.sliding.alloc(pages[:1])
+    pool.sliding.unref(pages)
+    with pytest.raises(AssertionError, match="without a window page"):
+        pool.sliding.unref(pages[:1])
+    pool.free_ids(pages)
+    assert pool.sliding.free_count == 15

@@ -85,6 +85,17 @@ class Sequence:
     start: int
     pages: torch.Tensor | None
     slot: int
+    # with a sliding pool: the window pages of positions window_first .. start + count - 1 (what a sliding layer reads)
+    window_pages: torch.Tensor | None = None
+    window_first: int = 0
+
+    def write_pages(self, sliding: bool) -> torch.Tensor:
+        """The pages for this sequence's own rows [start, start + count)."""
+        return self.window_pages[self.start - self.window_first:] if sliding else self.pages[self.start:self.start + self.count]
+
+    def read_pages(self, sliding: bool, first: int) -> torch.Tensor:
+        """The pages for positions [first, start + count) that attention reads."""
+        return self.window_pages[first - self.window_first:] if sliding else self.pages[first:self.start + self.count]
 
 
 @dataclass
@@ -101,6 +112,9 @@ class Layout:
     row_len: torch.Tensor | None = None
     steps: int = 1  # rows a sequence: 1 in decode, the pending token and its drafts in verification
     windows: torch.Tensor | None = None  # verification: [sequences, steps, visits, 3, width], the windows after each row
+    # with a sliding pool, decode and verification: `index` and `out_pages` as window pages (the sliding layers')
+    window_index: tuple[torch.Tensor, torch.Tensor] | None = None
+    window_out_pages: torch.Tensor | None = None
 
 
 FUSED = True  # False: prefill's queries, convolutions and attention as PyTorch operators (the tests' reference)
@@ -153,14 +167,14 @@ def _per_head(x: torch.Tensor, clip: float | None, rms_eps: float | None) -> tor
 
 def static_conv(x: torch.Tensor, taps: torch.Tensor, layout: Layout, visit: int, stream: str, add: torch.Tensor | None = None,
                 out_dtype: torch.dtype | None = None, clip: float | None = None, rms_eps: float | None = None,
-                pool: torch.Tensor | None = None) -> torch.Tensor | None:
+                pool: torch.Tensor | None = None, sliding: bool = False) -> torch.Tensor | None:
     """c = BF16((conv(x) + x) / sqrt(kernel + 1)) with per-channel taps [C, 4] (FP32, the current token last); with
     `add`, add + c as `out_dtype`; with `clip` or `rms_eps` (a key or value stream), c with each head clipped or
     RMS-normalized; with `pool` (an E4M3 cache) that written to the sequences' pages instead (-> None)."""
     streams = stream_rows(x, layout, visit, stream)
     if FUSED and x.is_cuda:
         parts = [prefill.conv(rows, prev, taps, add=None if add is None else add[seq.row:seq.row + seq.count], out_dtype=out_dtype or x.dtype,
-                              clip=clip, rms_eps=rms_eps, pool=None if pool is None else (pool, seq.pages[seq.start:seq.start + seq.count]))
+                              clip=clip, rms_eps=rms_eps, pool=None if pool is None else (pool, seq.write_pages(sliding)))
                  for (prev, rows), seq in zip(streams, layout.seqs)]
         return None if pool is not None else parts[0] if len(parts) == 1 else torch.cat(parts)
     assert pool is None, "the convolutions write a pool only through the fused kernels"
@@ -331,11 +345,14 @@ class Attention:
             pq, pk, pv = p[:, :nq], p[:, nq:nq + nk], p[:, nq + nk:]
         else:
             pq, pk, pv = project(self.query, x[0]), project(self.wk, x[sets // 2]), project(self.wv, x[-1])
-        caches = kv_pool.cache(visit)
+        store, index, out_pages = kv_pool, layout.index, layout.out_pages
+        if kv_pool.sliding is not None and visit in kv_pool.sliding.layers:  # its K/V live in the sliding pool
+            store, index, out_pages = kv_pool.sliding, layout.window_index, layout.window_out_pages
+        caches = store.cache(visit)
         q, rel, sink = kernels.prep(pq, pk, pv, self.q_scale, self.r_scale, self.k_taps, self.v_taps,
-                                    positions, layout.state, layout.rows, visit, caches, layout.out_pages, not self.local,
+                                    positions, layout.state, layout.rows, visit, caches, out_pages, not self.local,
                                     c.LOG_SCALING_FLOOR, c.LOG_SCALING_ALPHA, c.QK_CLIP, c.REL_CLIP, layout.windows, layout.steps)
-        indptr, indices = layout.index
+        indptr, indices = index
         attn = kernels.attention(q, rel, self.rel_proj_t, sink, caches, indptr, indices, layout.row_len,
                                  None if not self.local else c.SLIDING_WINDOW, c.HEAD_DIM ** -0.5, pq, self.q_size + self.r_size, layout.steps)
         if w3:
@@ -353,8 +370,10 @@ class Attention:
         gate_at, sink_at = self.q_size + self.r_size, 2 * self.q_size + self.r_size
         # an E4M3 pool every sequence has pages in: the key and value convolutions write it themselves, and a sliding
         # layer's CUDA attention reads pq and scales and clips the queries itself
-        to_pool = (fused and kv_pool is not None and kv_pool.page_size == 1 and kv_pool.cache(visit)[0].dtype == torch.float8_e4m3fn
-                   and kv_pool.rounding is None and not kv_pool.nvfp4 and all(seq.pages is not None for seq in layout.seqs))
+        sliding = kv_pool is not None and kv_pool.sliding is not None and visit in kv_pool.sliding.layers
+        store = kv_pool.sliding if sliding else kv_pool
+        to_pool = (fused and store is not None and kv_pool.page_size == 1 and store.cache(visit)[0].dtype == torch.float8_e4m3fn
+                   and store.rounding is None and not kv_pool.nvfp4 and all(seq.pages is not None for seq in layout.seqs))
         raw = to_pool and self.local
         if raw:
             q = rel = None
@@ -374,10 +393,10 @@ class Attention:
             q = q.to(xq.dtype)
             rel = r.to(xq.dtype) @ self.rel_proj  # [T, 24, extent]
         k, v = self.wk(xk), self.wv(xv)
-        kp, vp = kv_pool.cache(visit) if to_pool else (None, None)
+        kp, vp = store.cache(visit) if to_pool else (None, None)
         if self.local:
-            k = static_conv(k, self.k_taps, layout, visit, "k", clip=c.QK_CLIP, pool=kp)
-            v = static_conv(v, self.v_taps, layout, visit, "v", rms_eps=c.RMS_NORM_EPS, pool=vp)
+            k = static_conv(k, self.k_taps, layout, visit, "k", clip=c.QK_CLIP, pool=kp, sliding=sliding)
+            v = static_conv(v, self.v_taps, layout, visit, "v", rms_eps=c.RMS_NORM_EPS, pool=vp, sliding=sliding)
         else:
             taps = c.NUM_KV_HEADS * c.CONV_KERNEL
             k = dynamic_conv(k[:, :c.KV_SIZE], self.k_taps, k[:, c.KV_SIZE:c.KV_SIZE + taps], layout, visit, "k", clip=c.QK_CLIP,
@@ -394,10 +413,10 @@ class Attention:
                 keys, values, first, index = k[rows].contiguous(), v[rows].contiguous(), seq.start, None
             else:
                 if not to_pool:
-                    kv_pool.write(visit, seq.pages[seq.start:seq.start + seq.count], k[rows], v[rows])
+                    store.write(visit, seq.write_pages(sliding), k[rows], v[rows])
                 first = max(0, seq.start - window + 1) if window else 0
-                index = seq.pages[first:seq.start + seq.count]
-                keys, values = kv_pool.cache(visit)
+                index = seq.read_pages(sliding, first)
+                keys, values = store.cache(visit)
             if raw:
                 out = prefill.attention_raw(pq[rows], self.q_scale, self.r_scale, c.QK_CLIP, c.REL_CLIP, self.rel_proj_t, gate_at, sink_at,
                                             keys.view(-1, c.NUM_KV_HEADS, dim), values.view(-1, c.NUM_KV_HEADS, dim),
