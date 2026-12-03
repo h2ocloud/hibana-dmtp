@@ -116,6 +116,15 @@ class EngineConfig:
     spec_step_cost: float = 0.0               # HIBANA_SPEC_STEP_COST: a drafted token's cost against a depth-1 round, for adaptive depth (engine/depth.py; 0: fixed)
     spec_policy: str = "fixed"                # HIBANA_SPEC_POLICY: fixed | budget (engine/depth.RowBudget: verified drafts from scores and measured costs)
     draft_dir: str | None = None              # HIBANA_DRAFT
+    draft_pages: bool | None = None           # HIBANA_DRAFT_PAGES: a sliding-window DFlash2 draft past its window reads the 64-token pages the target attends to most, packed before its last HIBANA_DRAFT_RECENT tokens (proposers/parallel.py; unset: where they apply, on one Spark; 1: required; 0: off)
+    draft_budget: int = 0                     # HIBANA_DRAFT_BUDGET: context tokens such a draft reads, pages and recent tokens together (0: its trained window less one)
+    draft_recent: int = 512                   # HIBANA_DRAFT_RECENT: the latest context tokens it always reads, at their own positions
+    draft_queries: int = 8                    # HIBANA_DRAFT_QUERIES: the last committed tokens whose target queries rank the pages
+    draft_pick_layer: int = -1                # HIBANA_DRAFT_PICK_LAYER: the target full-attention layer (Inkling: visit) those queries come from (-1: the middle one)
+    draft_pool_gib: float = 0.0               # HIBANA_DRAFT_POOL_GIB: the draft's K/V in memory, a pool of 64-token pages (0: a window of them a request of the batch and room for two picks); every page is on the SSD (proposers/draft_pages.py)
+    draft_ssd_gib: float = 32.0               # HIBANA_DRAFT_SSD_GIB: the pages' file under HIBANA_SSD_DIR, least recently used first
+    draft_pick_early: bool = True             # HIBANA_DRAFT_PICK_EARLY: pick during the verification forward, on a second CUDA stream, as soon as the pick layer has run, so missing pages are read back while the rest of the forward runs (on one Spark; with tensor parallelism, and with 0, the pick is made after the forward)
+    draft_pages_wait: bool = False            # HIBANA_DRAFT_PAGES_WAIT: a draft waits for its pages' reads instead of drafting on the previous pick meanwhile (repeatable runs)
     host_floor_gib: float = HOST_FLOOR_KIB / 2**20  # HIBANA_HOST_FLOOR_GIB: MemAvailable the pools leave for the OS and other programs; admission holds and the guard acts under half of it
     draft_vocab: int = 0                      # HIBANA_DRAFT_VOCAB: reduced MTP draft vocabulary rows (0: full)
     draft_head: str = "fp8"                   # HIBANA_DRAFT_HEAD: fp8 (the target's head), w3 or w2
@@ -166,6 +175,9 @@ class EngineConfig:
                 raise ValueError(f"{name}={v}: a count of experts, or 0 (off)")
         if self.max_queued < 0:
             raise ValueError(f"HIBANA_MAX_QUEUED={self.max_queued}: must be a non-negative integer")
+        for name, v in (("HIBANA_DRAFT_POOL_GIB", self.draft_pool_gib), ("HIBANA_DRAFT_SSD_GIB", self.draft_ssd_gib)):
+            if v < 0:
+                raise ValueError(f"{name}={v}: must be non-negative")
 
     @property
     def ssd_buffers(self) -> dict[str, int]:
@@ -208,6 +220,15 @@ class EngineConfig:
             spec_step_cost=float(_str(e, "HIBANA_SPEC_STEP_COST") or 0.0),
             spec_policy=_str(e, "HIBANA_SPEC_POLICY", "fixed"),
             draft_dir=_str(e, "HIBANA_DRAFT"),
+            draft_pages=None if _str(e, "HIBANA_DRAFT_PAGES") is None else _flag(e, "HIBANA_DRAFT_PAGES"),
+            draft_budget=_int(e, "HIBANA_DRAFT_BUDGET", 0),
+            draft_recent=_positive(e, "HIBANA_DRAFT_RECENT", 512),
+            draft_queries=_positive(e, "HIBANA_DRAFT_QUERIES", 8),
+            draft_pick_layer=_int(e, "HIBANA_DRAFT_PICK_LAYER", -1),
+            draft_pool_gib=float(_str(e, "HIBANA_DRAFT_POOL_GIB") or 0.0),
+            draft_ssd_gib=float(_str(e, "HIBANA_DRAFT_SSD_GIB") or 32.0),
+            draft_pick_early=_flag(e, "HIBANA_DRAFT_PICK_EARLY", True),
+            draft_pages_wait=_flag(e, "HIBANA_DRAFT_PAGES_WAIT"),
             host_floor_gib=floor_kib(e) / 2**20,
             draft_vocab=_int(e, "HIBANA_DRAFT_VOCAB", 0),
             draft_head=_str(e, "HIBANA_DRAFT_HEAD", "fp8"),

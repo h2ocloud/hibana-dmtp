@@ -21,6 +21,9 @@ from hibana.weights.safetensors import SnapshotWeights
 
 
 class Attention:
+    tap = None  # the forward's feature dict while this layer's queries are requested (FeatureRequest.queries)
+    signal = None  # called (inside the graph too) after a verification forward ran this layer with its queries requested
+
     def __init__(self, w: SnapshotWeights, prefix: str, layer_id: int, device: torch.device, rope: PartialRotary, ragged: ops.RaggedAttention,
                  target: Target = QWEN38):
         self.layer_id = layer_id
@@ -56,6 +59,8 @@ class Attention:
             self.num_heads, self.num_kv_heads, self.head_dim, self.rope.rotary_dim, self.eps,
         )
         v = qkv[:, self.q_size * 2 + self.kv_size :].view(t, self.num_kv_heads, self.head_dim).contiguous()
+        if self.tap is not None:
+            self.tap["queries"], self.tap = q.view(t, -1), None
         return q, k, v, gate
 
     def _finish(self, attn: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:

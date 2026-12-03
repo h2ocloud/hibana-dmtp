@@ -429,6 +429,8 @@ class Inkling:
                 message = prefill.mix(sources[0], 1, queries, None, own=sources[1]) if prefill_rows else (sources, queries)
             if visit in ctx.feature_request.layers:
                 out.setdefault("features", {})[visit] = hidden.clone()
+            if visit == ctx.feature_request.queries:
+                layer.attn.tap = (out.setdefault("features", {}), ctx.mode == "verify")
             step = prefill_visit if prefill_rows else decode_visit
             hidden = step(layer, hidden, states, count, message if loop_pass else None, ctx.positions, layout, visit, ctx.kv_pool)
             count += layer.boundary

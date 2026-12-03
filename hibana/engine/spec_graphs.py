@@ -123,6 +123,8 @@ class VerifyGraphs:
     @torch.inference_mode()  # the dense capture's outputs are inference tensors
     def _sparse_body(self, st: dict) -> None:
         out = self.ex.model.forward(st["tokens"], st["ctx_sparse"])
+        # keep the selecting graph's own queries buffer: the pick layer signals before the copy into st["features"]
+        st["selecting_queries"] = (out.get("features") or {}).get("queries")
         st["norm"].copy_(out["norm"])
         for lid, rows in (out.get("features") or {}).items():
             st["features"][lid].copy_(rows)
@@ -166,6 +168,8 @@ class VerifyGraphs:
             self.ex.extras.fill(st["side"], side[0], side[1], side[2], n, columns=side[3])
         self._graphs[size, variant].replay()
         layers = {lid: value[:n] for lid, value in st["features"].items()} if st["features"] else None
+        if layers is not None and variant == "selecting" and st.get("selecting_queries") is not None:
+            layers["queries"] = st["selecting_queries"][:n]
         return st["norm"][:n], st["logits" if sampled else "argmax"][:n], st["ctx"], layers, st["logits"][:n]
 
 

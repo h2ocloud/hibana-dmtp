@@ -238,6 +238,9 @@ def relative_attention(q: torch.Tensor, rel: torch.Tensor, sink: torch.Tensor, k
 
 
 class Attention:
+    tap = None  # the forward's feature dict while this visit's queries are requested (FeatureRequest.queries)
+    signal = None  # called (inside the graph too) once a decode call's requested queries and its K/V are written
+
     def __init__(self, w, prefix: str, local: bool, device: torch.device, precision: str, w3=None):
         """`precision`: bf16 keeps the checkpoint's projections, nf12 also their lossless 12-bit copies, which decode
         calls read (`kernels/nf12.py`), fp8 quantizes them at load (`TrunkLinear`). `w3`: the calibrated 3-bit copies
@@ -352,6 +355,11 @@ class Attention:
         q, rel, sink = kernels.prep(pq, pk, pv, self.q_scale, self.r_scale, self.k_taps, self.v_taps,
                                     positions, layout.state, layout.rows, visit, caches, out_pages, not self.local,
                                     c.LOG_SCALING_FLOOR, c.LOG_SCALING_ALPHA, c.QK_CLIP, c.REL_CLIP, layout.windows, layout.steps)
+        if self.tap is not None:
+            features, verify = self.tap
+            features["queries"], self.tap = q.view(t, -1), None
+            if verify and self.signal is not None:
+                self.signal()
         indptr, indices = index
         attn = kernels.attention(q, rel, self.rel_proj_t, sink, caches, indptr, indices, layout.row_len,
                                  None if not self.local else c.SLIDING_WINDOW, c.HEAD_DIM ** -0.5, pq, self.q_size + self.r_size, layout.steps)
@@ -392,6 +400,8 @@ class Attention:
                 q, r = q * tau, r * tau
             q = q.to(xq.dtype)
             rel = r.to(xq.dtype) @ self.rel_proj  # [T, 24, extent]
+        if self.tap is not None:
+            self.tap[0]["queries"], self.tap = q.view(t, -1), None
         k, v = self.wk(xk), self.wv(xv)
         kp, vp = store.cache(visit) if to_pool else (None, None)
         if self.local:

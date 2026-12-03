@@ -262,6 +262,8 @@ class Executor:
         caps = proposer.requirements.capabilities
         if caps.checkpoint_cache and self.cache is not None:
             proposer.bind_checkpoint_cache(self.state_pool)
+        if getattr(proposer, "pages", False):  # DFlash2 far pages are ranked against the target's cached keys
+            proposer.bind_kv_pool(self.kv_pool)
         self.spec = SpecDecoder(self, proposer, state_strategy)
 
     def variant(self, seqs) -> str:
@@ -322,6 +324,8 @@ class Executor:
             req.rng_seed = request_seed(params.seed)
         self.state.admit(req, req.prefill_ids)
         req.state = State.PREFILL
+        if self.spec is not None and getattr(self.spec.proposer, "pages", False):
+            self.spec.proposer.prefetch(req)  # DFlash2 far pages: a prefix hit starts reading its pages back
         if req.media:
             if self.mrope:
                 req.rope = RopeLayout(req.media)
@@ -356,6 +360,12 @@ class Executor:
             # resumes whose drafter found the matched snapshot's metadata (hits) or not (fallbacks: MTP drafts on from a
             # stand-in row, DFlash2 stops drafting)
             stats['draft_resumes'] = {'hits': proposer.cache_hits, 'fallbacks': proposer.cache_fallbacks}
+        if getattr(proposer, "pages", False):  # DFlash2 far pages: drafts past the budget on picked pages / on the window, and the page store
+            stats['draft_pages'] = {'page_drafts': proposer.page_drafts, 'window_drafts': proposer.window_drafts,
+                                    'host_ms': round(proposer.page_seconds * 1e3, 1), 'scan_wait_ms': round(proposer.scan_seconds * 1e3, 1),
+                                    'early_picks': proposer.early_picks, 'early_missed': proposer.early_missed,
+                                    'early_wait_ms': round(proposer.early_seconds * 1e3, 1),
+                                    **proposer.store.stats(), **proposer.page_profile()}
         features = self.spec.proposer.feature_cache if self.spec is not None and self.spec.proposer.requirements.capabilities.checkpoint_cache else None
         if features is not None:
             stats['draft_features'] = {'entries': len(features.entries), 'bytes': features.bytes,
@@ -445,6 +455,9 @@ class Executor:
     def persist_prefixes(self, log=None) -> int:
         """At shutdown, with the engine stopped: write every cached prefix to
         the SSD tier so it survives the restart. Returns how many it wrote."""
+        proposer = self.spec.proposer if self.spec is not None else None
+        if getattr(proposer, "store", None) is not None:  # DFlash2 far pages: the sealed pages and their journal
+            proposer.store.drain()
         if self.cache is None or self.cache.ssd is None:
             return 0
         ssd = self.cache.ssd

@@ -28,7 +28,9 @@ def runtime(request, qwen38):
     gc.collect()  # the previous module's executor
     torch.cuda.empty_cache()
     model = qwen38
-    with torch.inference_mode():
+    from hibana.engine import config as engine_config
+    # the oracle reads the draft's rings (far pages keep a paged pool instead: tests/gpu/test_draft_far_pages.py)
+    with torch.inference_mode(), engine_config.using(engine_config.current().replace(draft_pages=False)):
         ex = Executor(model, num_pages=35000, num_slots=12)
         ex.enable_spec(7, proposer=request.param, state_strategy='reconstruct')
         ex.capture_graphs(log=print)
