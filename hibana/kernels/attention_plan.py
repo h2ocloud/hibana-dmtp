@@ -40,6 +40,9 @@ class AttentionGeometry:
     kv_dtype: torch.dtype = torch.bfloat16
     q_dtype: torch.dtype = torch.bfloat16
     window_left: int | None = None  # passed to FlashInfer only when set (the parallel draft's sliding window)
+    # set: FlashInfer rotates the queries and keys itself (plain RoPE), a key at its index in the request's rows and the
+    # queries at the last ones, so the cache holds unrotated keys (the parallel draft's far pages)
+    rope_theta: float | None = None
 
     @property
     def sm_scale(self) -> float:
@@ -67,6 +70,8 @@ class AttentionPlanner:
         kwargs = dict(causal=causal, q_data_type=g.q_dtype, kv_data_type=g.kv_dtype, sm_scale=g.sm_scale)
         if g.window_left is not None:
             kwargs["window_left"] = g.window_left
+        if g.rope_theta is not None:
+            kwargs.update(pos_encoding_mode="ROPE_LLAMA", rope_theta=g.rope_theta, rope_scale=1.0)
         self._call(wrapper, (qo_indptr, kv_indptr, kv_indices, last_page_len, g.q_heads, g.kv_heads, g.head_dim,
                              g.page_size if page_size is None else page_size), kwargs, guard)
 
