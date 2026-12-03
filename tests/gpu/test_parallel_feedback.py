@@ -23,7 +23,7 @@ def test_feedback_graphs_match_eager_and_keep_inputs_alive():
         return SimpleNamespace(k=15, window=window, pitch=pitch, context=SimpleNamespace(device=torch.device('cuda')),
             model=model(), features=torch.zeros(5, window, 5120, dtype=torch.bfloat16, device='cuda'),
             caches=[tuple(torch.zeros(5*pitch, 1, 8, 128, dtype=torch.bfloat16, device='cuda') for _ in range(2)) for _ in range(2)],
-            _save=lambda req, end: None)
+            _save=lambda req, end: None, pages=False, _unrotated=lambda positions: positions)
     p, ref = proposer(), proposer()
     graphs = FeedbackGraphs(p)
     graphs.capture()

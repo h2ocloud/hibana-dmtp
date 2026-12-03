@@ -456,3 +456,12 @@ def test_flashnext_3bit_profiles_refuse_to_start_without_the_copies(env, profile
     (current / "manifest.json").write_text("{}")
     s = resolve(env, "flashnext", profile)
     assert preflight.ensure_w3(s, fetch=False) == current.resolve() and not s.warnings
+
+
+def test_the_draft_pages_get_a_directory_with_the_ssd_tier_off(env):
+    """DFlash2 far pages are on unless HIBANA_DRAFT_PAGES=0, so a DFlash2 server gets this target's SSD directory for
+    their file with the SSD tier off too; an MTP server or HIBANA_DRAFT_PAGES=0 gets none."""
+    s = resolve(env, "27b", overrides={"HIBANA_SSD": "0"})
+    assert s.ssd is None and s.engine_env(None)["HIBANA_SSD_DIR"] == str(s.results / "ssd" / "qwen38")
+    assert "HIBANA_SSD_DIR" not in resolve(env, "27b", overrides={"HIBANA_SSD": "0", "HIBANA_DRAFT_PAGES": "0"}).engine_env(None)
+    assert "HIBANA_SSD_DIR" not in resolve(env, "flashnext", overrides={"HIBANA_SSD": "0", "HIBANA_PROPOSER": "mtp"}).engine_env(None)
