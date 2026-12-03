@@ -36,9 +36,12 @@ class FeedbackGraphs:
                 positions = steps + self.metadata[0]
                 ring = positions % p.window
                 rows = self.metadata[1] * p.window + ring
-                pages = self.metadata[1] * p.pitch + ring
+                if p.pages:  # the request's own block for each position's page
+                    pages = p.kv.device_rows(self.metadata[1], positions)
+                else:
+                    pages = self.metadata[1] * p.pitch + ring
                 p.features.view(-1, p.model.hidden)[rows] = hidden
-                p.model.context_kv(hidden, positions, p.caches, pages)
+                p.model.context_kv(hidden, p._unrotated(positions), p.caches, pages)
 
             self.graphs[count] = graph_set.capture(self.pool, forward)
         if log:

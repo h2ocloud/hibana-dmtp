@@ -482,6 +482,9 @@ class SpecDecoder:
                 # The masked argmax, written into the graph's own buffer: the device acceptance graph reads it there
                 # (and the masked logits for the relaxed rule). Sampled batches read the masked logits themselves.
                 z_flat.copy_(logits.argmax(-1))
+            early = getattr(self.proposer, "pick_during_verify", None)
+            if early is not None:  # DFlash2 far pages: pick while the launched forward's later layers still run
+                early(batch.requests, batch.kv_pages, layers, s_len, self.waiting)
             accept = getattr(graphs, "accept", None)
             if accept is not None and self.device_accept and (accept.eligible_sampled(batch.requests, batch.proposal) if batch.sampled
                                                               else accept.eligible(batch.requests)):

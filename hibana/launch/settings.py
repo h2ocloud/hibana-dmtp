@@ -439,6 +439,8 @@ class Settings:
             env["HIBANA_W3_WARNING"] = "; ".join(self.warnings)
         if self.ssd is not None:
             env["HIBANA_SSD_DIR"] = str(self.ssd)
+        elif self.parallel_draft and env.get("HIBANA_DRAFT_PAGES") != "0":  # the draft pages' file sits there with the tier off too: this target's own
+            env["HIBANA_SSD_DIR"] = str(Path(self.values.get("HIBANA_SSD_DIR") or self.results / "ssd" / self.target))
         return env
 
     def engine_args(self, tp: int = 1) -> list[str]:
