@@ -12,8 +12,9 @@ activations. See [Bolt](bolt.md) for formats, measurements, limits and validatio
 
 One NVIDIA GB10 (SM 12.1, a DGX Spark; two for [tensor parallel](tensor-parallel.md)), `aarch64`, about 128 GB
 unified memory, NVIDIA driver 580 or newer, the CUDA 13 toolkit in `/usr/local/cuda` (DGX OS ships it; FlashInfer
-and Hibana compile their GB10 kernels on first use) and [uv](https://docs.astral.sh/uv/). `--detach` also needs a
-user systemd session (`loginctl enable-linger` keeps it after logout).
+and Hibana compile their GB10 kernels on first use, Hibana's CUDA extensions while the weights load) and
+[uv](https://docs.astral.sh/uv/). `--detach` also needs a user systemd session (`loginctl enable-linger` keeps it after
+logout).
 
 Five targets, one per process, chosen by name: `27b` (`RadixArk/Qwen3.8-27B-NVFP4` at `319f741`, with the DFlash2
 drafter `incoai/Qwen3.8-27B-DFlash2` at `dedf8df`), `flashnext` (`RadixArk/Qwen3.8-Flash-Next-NVFP4` at

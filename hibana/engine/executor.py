@@ -68,6 +68,8 @@ class Executor:
         self.vision = getattr(model, "vision", None)  # optional: engine/contracts.VisionEncoder
         self.images = Encoder(self.vision, self.device) if self.vision is not None else None
         self.mrope = self.vision is not None and self.vision.mrope
+        from hibana.kernels import builds
+        builds.wait(log)  # before the plan reads MemAvailable: compilers still running are not memory the pools give up
         self.ledger = Ledger(target=self.target)
         self.ledger.record_cuda_allocated("weights")
         from hibana.cache.ssm_format import SsmFormat
