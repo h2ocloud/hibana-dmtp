@@ -1594,7 +1594,9 @@ def test_a_restart_lists_a_tail_only_with_its_window_objects(tmp_path):
     victim = next(iter(n for n in cache2._walk() if n.windows)).windows
     tier3.store.delete("win", next(iter(victim.values())).key)
     tier3.store.wait()
-    assert tier3.rebuild(cache3) == 0 and not any((tmp_path / "v2").rglob("*.tail"))
+    assert tier3.rebuild(cache3) == 0
+    tier3.store.wait()  # the store's writers delete the unlisted tail
+    assert not any((tmp_path / "v2").rglob("*.tail"))
 
 
 def test_an_async_restore_pins_resident_window_pages_against_snapshot_eviction(tmp_path):
