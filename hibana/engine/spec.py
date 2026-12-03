@@ -248,25 +248,29 @@ class SpecDecoder:
         costs = self._stored_costs(identity, wanted)
         # every rank measures when any lacks the record: the graphs' all-reduces need each rank replaying them
         loaded = all_reduce_min(int(costs is not None))[0] == 1
-        if not loaded:
+        if loaded:
+            kept = startup_cache.path("verify-costs", identity)
+        else:
             costs = [ragged.time_replay(b, rows, context, self.COST_REPLAYS) for b, rows in wanted]
-            startup_cache.store("verify-costs", identity, [[b, rows, ms] for (b, rows), ms in zip(wanted, costs)])
+            kept = startup_cache.store("verify-costs", identity, [[b, rows, ms] for (b, rows), ms in zip(wanted, costs)])
         policy.costs.update(zip(wanted, costs))
         self._common_costs()
         if log:
-            log(f"  verify costs: {'loaded' if loaded else 'measured'} ({startup_cache.path('verify-costs', identity) or 'not kept'})")
+            log(f"  verify costs: {'loaded' if loaded else 'measured'} ({kept or 'not kept'})")
             for b in ragged.sizes:
                 log(f"  verify cost, batch {b}: " + ", ".join(f"{r} rows {policy.costs[b, r]:.1f}" for r in ragged.budgets[b]) + " ms")
 
     def _cost_identity(self, context: int) -> dict:
         """What the verify graphs' times depend on beyond the build (startup_cache.build_identity): the target and its
-        weights (the executor's cache identity, tensor-parallel rank included), the proposer's features and depth, the
-        graphs' shapes, the timed context and the settings."""
+        weights (the executor's cache identity, tensor-parallel rank included), the proposer's features and depth and
+        whether its far pages are on (they change the verify graphs, and turn on from more than the settings: the SSD
+        directory's filesystem), the state strategy, the graphs' shapes, the timed context and the settings."""
         req = self.proposer.requirements
         ragged = self.ragged_graphs
         return {"build": startup_cache.build_identity(), "engine": self.ex._cache_identity(),
                 "proposer": [req.name, repr(req.features), repr(req.capabilities), self.k,
-                             repr(getattr(self.proposer, "cache_identity", None))],
+                             repr(getattr(self.proposer, "cache_identity", None)), bool(getattr(self.proposer, "pages", False))],
+                "state_strategy": self.state_strategy,
                 "graphs": {"steps": ragged.steps, "max_context": ragged.max_context, "max_batch": self.ex.max_batch,
                            "budgets": [[b, list(r)] for b, r in sorted(ragged.budgets.items())],
                            "context": context, "replays": self.COST_REPLAYS},

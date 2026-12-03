@@ -14,6 +14,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import secrets
 import sysconfig
 from functools import lru_cache
 from pathlib import Path
@@ -24,7 +25,7 @@ import torch
 # changing them keeps the records. Any other setting, including one added later, is part of it.
 RUN_ONLY = frozenset({"results", "model_alias", "max_queued", "w3_warning", "exit_on_failure", "host_floor_gib",
                       "kv_pool_tokens", "traces", "traces_max_mib", "ssd", "ssd_gib", "ssd_dir", "ssd_trace",
-                      "ssd_writers"})
+                      "ssd_writers", "ssd_block_tokens", "ssd_staging_mib", "ssd_chunk_mib"})
 
 
 def tree_hash(root: Path) -> str:
@@ -36,16 +37,21 @@ def tree_hash(root: Path) -> str:
     return h.hexdigest()[:20]
 
 
-@lru_cache(maxsize=1)
 def build_identity() -> dict:
     """The code and the machine: every file of the hibana package (Python and kernel sources), the installed
-    distributions with their versions, the GPU, its driver and the CUDA PyTorch was built with."""
+    distributions with their versions, the GPU, its driver and the CUDA PyTorch was built with (a copy: callers
+    may change theirs)."""
+    return dict(_build_identity())
+
+
+@lru_cache(maxsize=1)
+def _build_identity() -> dict:
     # the environment's own site-packages only: the default search follows sys.path, which holds the working directory
     # under `python -m`, so a checkout's hibana.egg-info would make the key depend on where the server started
     site = sorted({sysconfig.get_paths()[k] for k in ("purelib", "platlib")})
     packages = "\n".join(sorted(f"{d.metadata['Name']}=={d.version}" for d in importlib.metadata.distributions(path=site)))
     try:
-        driver = Path("/proc/driver/nvidia/version").read_text().splitlines()[0]
+        driver = (Path("/proc/driver/nvidia/version").read_text().splitlines() or ["unknown"])[0]
     except OSError:
         driver = "unknown"
     gpu = {}
@@ -94,7 +100,7 @@ def store(kind: str, identity: dict, payload) -> Path | None:
     p = path(kind, identity)
     if p is None:
         return None
-    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")  # two containers may share HIBANA_RESULTS as pid 1
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps({"identity": json.loads(_canonical(identity)), "payload": payload}))
@@ -102,5 +108,8 @@ def store(kind: str, identity: dict, payload) -> Path | None:
     except OSError:
         return None
     finally:
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     return p

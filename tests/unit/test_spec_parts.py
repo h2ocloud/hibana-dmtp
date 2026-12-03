@@ -314,13 +314,13 @@ def test_row_budget_keeps_each_buckets_cap():
     assert capped.allot(_requests(3, greedy=False), None, 15)[0] == [7] * 3
 
 
-def _timed_spec(times, budgets={1: (2, 4), 2: (4, 8)}):
+def _timed_spec(times, budgets={1: (2, 4), 2: (4, 8)}, state_strategy="snapshots", pages=False):
     """A SpecDecoder holding only what measure_costs reads; its graphs' timings come from `times` in order."""
     from hibana.engine.depth import RowBudget
     from hibana.engine.spec import SpecDecoder
     spec = SpecDecoder.__new__(SpecDecoder)
-    spec.depth_policy, spec.k = RowBudget(15, tuple(budgets), packed_rows=budgets), 15
-    spec.proposer = SimpleNamespace(requirements=ProposerRequirements("dflash2", max_depth=15))
+    spec.depth_policy, spec.k, spec.state_strategy = RowBudget(15, tuple(budgets), packed_rows=budgets), 15, state_strategy
+    spec.proposer = SimpleNamespace(requirements=ProposerRequirements("dflash2", max_depth=15), pages=pages)
     spec.ex = SimpleNamespace(max_context=8192, max_batch=2, _cache_identity=lambda: {"target": "qwen38"})
     replays, times = [], iter(times)
 
@@ -376,3 +376,54 @@ def test_build_identity_follows_kernel_sources_not_bytecode(tmp_path):
     assert tree_hash(tmp_path) == before
     source.write_text("b")
     assert tree_hash(tmp_path) != before
+
+
+def _start(tmp_path, times, **spec_args):
+    from hibana.engine import config
+    spec, replays = _timed_spec(times, **spec_args)
+    with config.using(config.EngineConfig(results=str(tmp_path))):
+        spec.measure_costs()
+    return spec.depth_policy.costs, len(replays)
+
+
+def test_verify_costs_follow_the_state_strategy_and_far_pages(tmp_path, monkeypatch):
+    """Neither is a setting the identity's settings hold: the state strategy is the executor's argument, and far pages
+    turn on from the SSD directory's filesystem too; both change the verify graphs."""
+    from hibana.engine import startup_cache
+    monkeypatch.setattr(startup_cache, "build_identity", lambda: {"source": "a"})
+    first, n = _start(tmp_path, [50.0] * 4)
+    assert n == 4 and _start(tmp_path, []) == (first, 0)
+    assert _start(tmp_path, [60.0] * 4, state_strategy="reconstruct")[1] == 4
+    assert _start(tmp_path, [70.0] * 4, pages=True)[1] == 4
+    assert _start(tmp_path, [], state_strategy="reconstruct")[1] == 0 and _start(tmp_path, [], pages=True)[1] == 0
+
+
+def test_tensor_parallel_ranks_measure_when_any_rank_misses(tmp_path, monkeypatch):
+    """A rank with the record still measures when another lacks it (the graphs' collectives need every rank), and keeps
+    the slowest rank's costs either way."""
+    from hibana.engine import spec as spec_mod, startup_cache
+    monkeypatch.setattr(startup_cache, "build_identity", lambda: {"source": "a"})
+    first, _ = _start(tmp_path, [50.0] * 4)
+    monkeypatch.setattr(spec_mod, "all_reduce_min", lambda *values: [0 for _ in values])  # the other rank misses
+    common = []
+    monkeypatch.setattr(spec_mod.SpecDecoder, "_common_costs", lambda self: common.append(dict(self.depth_policy.costs)))
+    costs, n = _start(tmp_path, [55.0] * 4)
+    assert n == 4 and list(costs.values()) == [55.0] * 4 and len(common) == 1
+    monkeypatch.setattr(spec_mod, "all_reduce_min", lambda *values: list(values))  # every rank hits: loads, still common
+    assert _start(tmp_path, [])[1] == 0 and len(common) == 2
+
+
+def test_an_unwritable_directory_keeps_nothing_and_raises_nothing(tmp_path, monkeypatch):
+    from hibana.engine import config, startup_cache
+    root = tmp_path / "results"
+    (root / "startup" / "verify-costs").mkdir(parents=True)
+    with config.using(config.EngineConfig(results=str(root))):
+        def refuse(*args, **kwargs):
+            raise PermissionError("read-only")
+        monkeypatch.setattr(startup_cache.Path, "write_text", refuse)
+        monkeypatch.setattr(startup_cache.Path, "unlink", refuse)
+        assert startup_cache.store("verify-costs", {"a": 1}, [1]) is None
+        logged = []
+        spec, replays = _timed_spec([50.0] * 4)
+        spec.measure_costs(log=logged.append)
+        assert len(replays) == 4 and "measured (not kept)" in logged[0]
