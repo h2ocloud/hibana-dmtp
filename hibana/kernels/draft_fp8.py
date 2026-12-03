@@ -9,8 +9,10 @@ import triton
 import triton.language as tl
 
 
+# N and PARTS are run-time arguments: as constexprs every activation size (each prefill length times each projection
+# width) compiled its own pair of kernels, ~100 ms on the GB10 before the first launch of that size.
 @triton.jit
-def _amax(X, Partial, N: tl.constexpr, BLOCK: tl.constexpr):
+def _amax(X, Partial, N, BLOCK: tl.constexpr):
     p = tl.program_id(0)
     i = p * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(X + i, i < N, 0).to(tl.float32)
@@ -18,8 +20,7 @@ def _amax(X, Partial, N: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _pack(X, Partial, Y, Scale, N: tl.constexpr, PARTS: tl.constexpr,
-          REDUCE: tl.constexpr, BLOCK: tl.constexpr):
+def _pack(X, Partial, Y, Scale, N, PARTS, REDUCE: tl.constexpr, BLOCK: tl.constexpr):
     p = tl.program_id(0)
     j = tl.arange(0, REDUCE)
     peak = tl.max(tl.load(Partial + j, j < PARTS, 0), 0)

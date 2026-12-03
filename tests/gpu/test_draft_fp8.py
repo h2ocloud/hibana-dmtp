@@ -10,7 +10,7 @@ def reference(x):
     return (x.float() / scale).clamp(-448, 448).to(torch.float8_e4m3fn), scale
 
 
-@pytest.mark.parametrize('shape', [(8, 5120), (16, 4096), (64, 17408), (1, 128)])
+@pytest.mark.parametrize('shape', [(8, 5120), (16, 4096), (64, 17408), (1, 128), (7, 1000)])  # 7000: not a multiple of 16
 @pytest.mark.parametrize('amplitude', [0., 1., 1e-10, 1000.])
 def test_dynamic_pack_matches_reference(shape, amplitude):
     from hibana.kernels.draft_fp8 import quant_dynamic
