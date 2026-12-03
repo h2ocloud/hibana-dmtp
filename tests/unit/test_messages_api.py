@@ -649,19 +649,34 @@ def test_openai_leading_system_messages_merge(snapshot):
     assert text.count('<|im_start|>system') == 1 and 'first\n\nsecond<|im_end|>' in text
 
 
-@pytest.mark.parametrize('field,effort,expected', [
-    ({'output_config': {'effort': 'low'}}, None, 'low'),
-    ({'output_config': {'effort': 'medium'}}, None, 'medium'),
-    ({'output_config': {'effort': 'high'}}, None, 'xhigh'),
-    ({'output_config': {'effort': 'max'}}, None, 'xhigh'),
-    ({'reasoning_effort': 'low'}, None, 'low'),
-    ({'output_config': {'effort': 'unheard-of'}}, None, None),
-    ({'output_config': {'effort': 'low'}, 'chat_template_kwargs': {'reasoning_effort': 'medium'}}, None, 'medium'),
+@pytest.mark.parametrize('field,default,switch,expected', [
+    ({'output_config': {'effort': 'low'}}, '', None, (True, 'low')),
+    ({'output_config': {'effort': 'medium'}}, '', None, (True, 'medium')),
+    ({'output_config': {'effort': 'high'}}, '', None, (True, 'xhigh')),
+    ({'output_config': {'effort': 'max'}}, '', None, (True, 'xhigh')),
+    ({'reasoning_effort': 'low'}, '', None, (True, 'low')),
+    ({'reasoning_effort': 'minimal'}, '', None, (True, 'low')),
+    ({'reasoning_effort': 'NONE'}, '', None, (False, None)),
+    ({'output_config': {'effort': 'unheard-of'}}, '', None, (True, None)),
+    ({'output_config': {'effort': 'low'}, 'chat_template_kwargs': {'reasoning_effort': 'medium'}}, '', None, (True, 'medium')),
+    # the server's level stands in for a request that names none (an unknown one counts as none)
+    ({}, '', None, (True, None)),
+    ({}, 'none', None, (False, None)),
+    ({}, 'low', None, (True, 'low')),
+    ({'reasoning_effort': 'unheard-of'}, 'none', None, (False, None)),
+    ({'reasoning_effort': 'high'}, 'none', None, (True, 'xhigh')),  # a request asking for reasoning gets it
+    ({'reasoning_effort': 'none'}, 'high', None, (False, None)),
+    # an explicit switch decides on or off, and a level reaches the template only with thinking on
+    ({'chat_template_kwargs': {'enable_thinking': True}}, 'none', None, (True, None)),
+    ({'chat_template_kwargs': {'enable_thinking': False}, 'reasoning_effort': 'high'}, '', None, (False, None)),
+    ({'output_config': {'effort': 'high'}}, '', False, (False, None)),
+    ({}, 'none', True, (True, None)),
+    ({'chat_template_kwargs': {'enable_thinking': False}}, '', True, (True, None)),  # the Messages switch wins
 ])
-def test_client_effort_selects_template_reasoning_effort(field, effort, expected):
+def test_thinking_and_effort_resolve_from_the_request_then_the_server(field, default, switch, expected):
     from hibana.api.validation import _template_kwargs
-    kwargs, thinking = _template_kwargs(field)
-    assert kwargs.get('reasoning_effort') == expected and thinking
+    kwargs, thinking = _template_kwargs(field, default, switch)
+    assert (thinking, kwargs.get('reasoning_effort')) == expected
 
 
 def test_effort_reaches_the_rendered_prompt(snapshot):

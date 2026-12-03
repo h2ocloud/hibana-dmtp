@@ -80,6 +80,8 @@ def _str(env: Mapping[str, str], name: str, default: str | None = None) -> str |
     return default if value in (None, "") else value
 
 
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")  # a request's or the server's effort; none: thinking off
+
 @dataclass(frozen=True)
 class EngineConfig:
     # --- target and files
@@ -92,6 +94,7 @@ class EngineConfig:
     max_context: int | None = None            # HIBANA_MAX_CONTEXT (0/unset: the target's)
     max_batch: int = 4                        # HIBANA_MAX_BATCH: most requests decoded together, 1-128 (the throughput profile: 16)
     max_queued: int = 0                       # HIBANA_MAX_QUEUED: requests queued before HTTP 429, at least the profile's (0: the profile's)
+    reasoning_effort: str = ""                # HIBANA_REASONING_EFFORT: none (thinking off) | minimal | low | medium | high | xhigh | max for chat and Messages requests that set neither thinking nor an effort ("": on, the template's default)
     cuda_arch: str = "12.1a"                  # HIBANA_CUDA_ARCH for the JIT-built CUDA kernels
     tp_allreduce: str = "rdma"                # HIBANA_TP_ALLREDUCE: rdma (the one-shot for decode-sized all-reduces between two ranks) or nccl (every one on NCCL, as vLLM)
     # --- weights and numerics
@@ -174,6 +177,8 @@ class EngineConfig:
         for name, v in (("HIBANA_MOE_KEEP", self.moe_keep), ("HIBANA_MOE_BUDGET", self.moe_budget)):
             if v < 0:
                 raise ValueError(f"{name}={v}: a count of experts, or 0 (off)")
+        if self.reasoning_effort not in ("", *REASONING_EFFORTS):
+            raise ValueError(f"HIBANA_REASONING_EFFORT={self.reasoning_effort}: one of {', '.join(REASONING_EFFORTS)}, or unset")
         if self.max_queued < 0:
             raise ValueError(f"HIBANA_MAX_QUEUED={self.max_queued}: must be a non-negative integer")
         for name, v in (("HIBANA_DRAFT_POOL_GIB", self.draft_pool_gib), ("HIBANA_DRAFT_SSD_GIB", self.draft_ssd_gib)):
@@ -199,6 +204,7 @@ class EngineConfig:
             max_context=_int(e, "HIBANA_MAX_CONTEXT", 0) or None,
             max_batch=_int(e, "HIBANA_MAX_BATCH", 4),
             max_queued=_int(e, "HIBANA_MAX_QUEUED", 0),
+            reasoning_effort=_str(e, "HIBANA_REASONING_EFFORT", "").lower(),
             cuda_arch=_str(e, "HIBANA_CUDA_ARCH", "12.1a"),
             tp_allreduce=_str(e, "HIBANA_TP_ALLREDUCE", "rdma"),
             w3_decode=_flag(e, "HIBANA_W3_DECODE"),

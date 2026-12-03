@@ -1,5 +1,6 @@
 """HTTP input normalization and supported output-control validation."""
 import math
+from hibana.engine.config import REASONING_EFFORTS
 from hibana.engine.sampler import InvalidRequest, SamplingParams
 
 # The relaxed rules requests get when they do not set their own (set once by serve()): greedy requests that set
@@ -100,22 +101,27 @@ def _stops(body: dict) -> list[str]:
     return stops
 
 
-# Client effort levels onto the template's reasoning_effort (xhigh, medium, low).
-_EFFORT = {"low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh"}
+# Client effort levels onto the template's reasoning_effort (xhigh, medium, low); "none" turns thinking off.
+_EFFORT = {"minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh"}
 
 
-def _template_kwargs(body: dict) -> tuple[dict, bool]:
-    """chat_template_kwargs without enable_thinking, and the thinking switch (default on).
+def _template_kwargs(body: dict, default_effort: str = "", thinking: bool | None = None) -> tuple[dict, bool]:
+    """chat_template_kwargs without enable_thinking, and the thinking switch.
 
-    A client effort level (OpenAI `reasoning_effort`, Anthropic
-    `output_config.effort`) selects the template's reasoning effort unless
-    chat_template_kwargs sets it; unknown levels keep the template default."""
+    An explicit switch decides first: `thinking` (the Messages API's), else `chat_template_kwargs.enable_thinking`.
+    Otherwise the client's effort level (OpenAI `reasoning_effort`, Anthropic `output_config.effort`), else the
+    server's `default_effort` (HIBANA_REASONING_EFFORT), does: "none" is thinking off, any other level thinking on at
+    that level; neither (or an unknown level) is thinking on at the template's default. The level reaches the
+    template only with thinking on, and not over chat_template_kwargs' own reasoning_effort."""
     kwargs = dict(body.get("chat_template_kwargs") or {})
     config = body.get("output_config")
     effort = body.get("reasoning_effort") or (config.get("effort") if isinstance(config, dict) else None)
-    if "reasoning_effort" not in kwargs and isinstance(effort, str) and effort.lower() in _EFFORT:
-        kwargs["reasoning_effort"] = _EFFORT[effort.lower()]
-    return kwargs, bool(kwargs.pop("enable_thinking", True))
+    effort = effort.lower() if isinstance(effort, str) and effort.lower() in REASONING_EFFORTS else default_effort
+    switch = kwargs.pop("enable_thinking", None)
+    thinking = bool(thinking if thinking is not None else switch if switch is not None else effort != "none")
+    if thinking and "reasoning_effort" not in kwargs and effort in _EFFORT:
+        kwargs["reasoning_effort"] = _EFFORT[effort]
+    return kwargs, thinking
 
 
 def _output_spec(body: dict) -> tuple[str, object] | None:
