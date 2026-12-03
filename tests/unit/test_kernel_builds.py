@@ -27,7 +27,7 @@ def test_a_child_builds_each_needed_extension_without_loading_it_in_the_server(t
     import fake_ext
     monkeypatch.setattr(builds, "needed", lambda *a, **k: [fake_ext.module])
     started = time.monotonic()
-    builds.start(None, None)
+    builds.start(None, EngineConfig())
     assert time.monotonic() - started < 0.2  # the caller goes on loading weights
     builds.wait()
     assert int((tmp_path / "built").read_text()) != os.getpid()
@@ -40,10 +40,21 @@ def test_children_run_in_their_own_session(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)))
     from hibana.kernels import w3
     monkeypatch.setattr(builds, "needed", lambda *a, **k: [w3._module])
-    builds.start(None, None)
+    builds.start(None, EngineConfig(cuda_arch="12.0"))
     builds.wait()
     (cmd, kw), = calls
     assert cmd[0] == sys.executable and cmd[-2:] == ["hibana.kernels.w3", "_module"] and kw["start_new_session"]
+    assert kw["env"]["HIBANA_CUDA_ARCH"] == "12.0"  # the server's arch, whatever the child's environment says
+
+
+def test_wait_logs_only_a_wait_worth_noting(monkeypatch):
+    lines = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: time.sleep(0.6))
+    from hibana.kernels import w3
+    monkeypatch.setattr(builds, "needed", lambda *a, **k: [w3._module])
+    builds.start(None, EngineConfig())
+    assert builds.wait(lines.append) > 0.5 and lines and "hibana.kernels.w3" in lines[0]
+    assert builds.wait(lines.append) < 0.5 and len(lines) == 1  # nothing left: no line
 
 
 def test_each_target_builds_what_its_settings_use():
@@ -55,3 +66,33 @@ def test_each_target_builds_what_its_settings_use():
     assert "hibana.kernels.kv_copy.module" in names("qwen38", HIBANA_SSD=1)
     assert "hibana.kernels.kv_copy.module" not in names("qwen38")
     assert "hibana.kernels.nemotron_moe._module" in names("nemotron")
+    assert "hibana.kernels.iq2_moe._module" in names("bolt", HIBANA_BOLT_EXPERTS="fp8")
+    assert "hibana.kernels.iq2_moe._module" not in names("bolt")  # b12x experts
+
+
+def test_flashnext_builds_by_trunk_and_spark_count():
+    def names(tp=1, **env):
+        cfg = EngineConfig.from_env({k: str(v) for k, v in env.items()})
+        return {f"{f.__module__}.{f.__qualname__}" for f in builds.needed(targets.get("flashnext"), cfg, tp)}
+    assert {"hibana.kernels.fp8_gemv_cuda._module", "hibana.model.flashnext.ple._native"} <= names()
+    assert "hibana.kernels.fp8_gemv_cuda._module" not in names(HIBANA_FLASHNEXT_TRUNK="bf16")  # TrunkLinear in BF16
+    assert "hibana.model.flashnext.ple._native" not in names(tp=2)  # two Sparks keep the PLE table on the device
+    assert "hibana.model.flashnext.ple._native" in names(tp=2, HIBANA_PLE_RESIDENT=0)
+
+
+def test_speculation_decides_the_draft_kernels():
+    def names(target, **env):
+        cfg = EngineConfig.from_env({k: str(v) for k, v in env.items()})
+        return {f"{f.__module__}.{f.__qualname__}" for f in builds.needed(targets.get(target), cfg)}
+    w3, gdn = "hibana.kernels.w3._module", "hibana.kernels.gdn_verify.module"
+    # the 3-bit kernels: the 3-bit decode, or a 2/3-bit draft head, which only the MTP proposer drafts through
+    assert w3 in names("nemotron", HIBANA_SPEC=3, HIBANA_PROPOSER="mtp", HIBANA_DRAFT_HEAD="w2")
+    assert w3 not in names("nemotron", HIBANA_SPEC=0, HIBANA_PROPOSER="mtp", HIBANA_DRAFT_HEAD="w2")
+    assert w3 not in names("flashnext", HIBANA_SPEC=9, HIBANA_PROPOSER="dflash2", HIBANA_DRAFT_HEAD="w2")
+    assert w3 in names("qwen38", HIBANA_SPEC=0, HIBANA_W3_DECODE=1)
+    # the 27B's FP32 recurrent-state verify kernel: only when the server speculates (a tool leaves HIBANA_SPEC unset)
+    assert gdn in names("qwen38", HIBANA_SPEC=15)
+    assert gdn not in names("qwen38", HIBANA_SPEC=0) and gdn not in names("qwen38")
+    assert gdn not in names("qwen38", HIBANA_SPEC=15, HIBANA_SSM_STATE="int8")
+    assert "hibana.kernels.verify_attn_cuda.module" in names("qwen38", HIBANA_KV_FORMAT="nvfp4")
+    assert "hibana.kernels.verify_attn_cuda.module" not in names("qwen38", HIBANA_KV_FORMAT="nvfp4", HIBANA_VERIFY_ATTENTION="fa2")
