@@ -1823,3 +1823,16 @@ def test_a_snapshot_over_a_restore_in_flight_keeps_its_own_window(tmp_path, lose
     window_check(cache, kv)
     got = window_bytes(cache, kv, sp, IDS)
     assert all(torch.equal(a, b) for a, b in zip(got[2:-1], first[2:-1]))
+
+
+def test_the_least_budget_counts_a_sliding_prefixs_window(tmp_path):
+    """With a sliding pool the shortest kept prefix also stores the window rows its tail holds and its packed window
+    objects: the least budget is what it takes on the drive, so a budget under it turns the tier off."""
+    cache, tier, kv, sp = window_engine(tmp_path)
+    tier.codecs.clear()
+    tier.min_tokens = len(IDS)
+    window_release(cache, tier, kv, sp, IDS, seed=4)
+    settle(cache, tier)
+    evict_all(cache, kv)
+    settle(cache, tier)
+    assert tier.prefixes == 1 and tier.used == tier.min_budget

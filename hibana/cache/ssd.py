@@ -633,11 +633,17 @@ class SsdTier:
 
     @property
     def min_budget(self) -> int:
-        """The drive bytes of the shortest prefix the tier keeps (`min_tokens`): its blocks and its tail, each file a
-        header page and its payload in whole pages."""
+        """The drive bytes of the shortest prefix the tier keeps (`min_tokens`): its blocks and its tail (with a sliding
+        pool, the window rows it holds) and its packed window objects, each file a header page and its payload in whole
+        pages."""
         whole, rows = divmod(self.min_tokens, self.block)
         tail = (self._payload(rows)[1] if rows else 0) + sum(_seg_pad(t.numel() * t.element_size()) for _, t in self._state(0))
-        return whole * (ALIGN + _pad(self._payload(self.block)[1])) + ALIGN + _pad(tail)
+        objects = 0
+        if self._window:
+            window_rows, ends = self._tail_window(self.min_tokens)
+            tail += self._window_payload(len(window_rows))[1] if window_rows else 0
+            objects = len(ends) * (ALIGN + _pad(self._window_payload(WINDOW_BLOCK)[1]))
+        return whole * (ALIGN + _pad(self._payload(self.block)[1])) + ALIGN + _pad(tail) + objects
 
     def _gather_block(self, item, wait: bool = False) -> bool:
         return self._gather_blocks([item], wait) == 1
