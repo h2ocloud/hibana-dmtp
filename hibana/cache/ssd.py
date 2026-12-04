@@ -101,7 +101,7 @@ import torch
 
 from hibana.cache.radix import Node, RadixCache, SsdHit, SsdRef, window_split, window_tail
 from hibana.cache.snapshot import Snapshot
-from hibana.cache.ssd_store import SEG_ALIGN, Header, SsdStore, _pad, _seg_pad, block_hash, tail_hash, window_hash
+from hibana.cache.ssd_store import ALIGN, SEG_ALIGN, Header, SsdStore, _pad, _seg_pad, block_hash, tail_hash, window_hash
 from hibana.distributed import all_reduce_min, common_values
 from hibana.engine.upload import upload
 
@@ -114,6 +114,18 @@ HOLD_STEPS = 1000  # a landed asynchronous restore locks its node this many engi
 # State slots restores lock beyond the running requests' own (the pool plan's slot floor, `Ledger.plan`): one restore
 # reads at a time, and none starts while a landed one waits for its request, which then locks that slot itself.
 RESTORE_SLOTS = 1
+
+
+def drive_reserve(size: int) -> int:
+    """The space the tier does not grow into on a drive of `size` bytes: a tenth of it, at most 64 GiB."""
+    return min(size // 10, 64 * GIB)
+
+
+def drive_budget(requested: int, stored: int, free: int, size: int) -> int:
+    """The budget on a drive of `size` bytes with `free` bytes this user can write: `requested`, capped to what is
+    `stored` plus the free space beyond the reserve, so the tier keeps what it stores but does not grow into the
+    reserve."""
+    return min(requested, stored + max(0, free - drive_reserve(size)))
 
 
 @dataclass(eq=False)
@@ -618,6 +630,20 @@ class SsdTier:
     def _block_charge(self) -> int:
         """What one block's host copy holds against the staging limit."""
         return _charge([self._payload(self.block)[1]], self.device.type == "cuda")
+
+    @property
+    def min_budget(self) -> int:
+        """The drive bytes of the shortest prefix the tier keeps (`min_tokens`): its blocks and its tail (with a sliding
+        pool, the window rows it holds) and its packed window objects, each file a header page and its payload in whole
+        pages."""
+        whole, rows = divmod(self.min_tokens, self.block)
+        tail = (self._payload(rows)[1] if rows else 0) + sum(_seg_pad(t.numel() * t.element_size()) for _, t in self._state(0))
+        objects = 0
+        if self._window:
+            window_rows, ends = self._tail_window(self.min_tokens)
+            tail += self._window_payload(len(window_rows))[1] if window_rows else 0
+            objects = len(ends) * (ALIGN + _pad(self._window_payload(WINDOW_BLOCK)[1]))
+        return whole * (ALIGN + _pad(self._payload(self.block)[1])) + ALIGN + _pad(tail) + objects
 
     def _gather_block(self, item, wait: bool = False) -> bool:
         return self._gather_blocks([item], wait) == 1

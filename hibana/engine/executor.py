@@ -3,7 +3,6 @@ cached prefixes and state checkpoints, batched decode, CUDA graphs, generate."""
 
 from __future__ import annotations
 
-import os
 import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -404,14 +403,15 @@ class Executor:
 
     def enable_ssd_tier(self, log=None) -> None:
         """With HIBANA_SSD=1, put the SSD tier (`cache/ssd.py`) under the prefix
-        cache, up to HIBANA_SSD_GIB in HIBANA_SSD_DIR, and list the prefixes it
-        already holds. Call after the proposer exists so its auxiliary state
-        travels with stored prefixes. The tier runs on every tensor-parallel
-        rank or on none; without it, the cache drops evicted prefixes and their
-        next requests prefill again."""
+        cache, up to HIBANA_SSD_GIB in HIBANA_SSD_DIR, capped to stay out of
+        the drive's reserve, and list the prefixes it already holds. Call
+        after the proposer exists so its auxiliary state travels with stored
+        prefixes. The tier runs on every tensor-parallel rank or on none;
+        without it, the cache drops evicted prefixes and their next requests
+        prefill again."""
         from hibana.cache.ledger import GIB
-        from hibana.cache.ssd import SsdTier
-        from hibana.cache.ssd_store import SsdStore
+        from hibana.cache.ssd import SsdTier, drive_budget, drive_reserve
+        from hibana.cache.ssd_store import SsdStore, drive_space
         from hibana.engine.config import current
 
         cfg = current()
@@ -433,19 +433,23 @@ class Executor:
             return
         if proposer is not None and proposer.requirements.capabilities.stored_payload:
             tier.register_codec(*proposer.auxiliary_codec())
-        self.cache.ssd = tier
         listed = tier.rebuild(self.cache)
-        # never fill the drive: at most what is stored plus the free space beyond a reserve (a tenth of the drive, at
-        # most 64 GiB), the same on every rank (each trims its own copy of the same tree)
-        fs = os.statvfs(store.base)
-        reserve = min(fs.f_blocks * fs.f_frsize // 10, 64 * GIB)
-        room = tier.used + max(0, fs.f_bavail * fs.f_frsize - reserve)
-        budget = all_reduce_min(min(tier.budget, room) // 2**20)[0] * 2**20  # in MiB
+        store.wait()  # rebuild's deletes and the removal of old epochs free their space before it is measured
+        # at most what is stored plus the drive's free space beyond its reserve (`drive_budget`), measured once, the
+        # same on every rank (each trims its own copy of the same tree)
+        free, size = drive_space(store.base)
+        budget = all_reduce_min(drive_budget(tier.budget, tier.used, free, size))[0]
+        room = f"{free / GIB:.1f} GiB free, {drive_reserve(size) / GIB:.1f} GiB kept free"
+        if not listed and budget < tier.min_budget:  # nothing stored, so rebuild added nothing to the cache
+            if log:
+                log(f"  ssd tier: disabled (a {budget / GIB:.1f} GiB budget holds no prefix: {room})")
+            return
         if budget < tier.budget and log:
-            log(f"  ssd tier: budget {tier.budget / GIB:.0f} -> {budget / GIB:.0f} GiB, what the drive has free")
+            log(f"  ssd tier: budget {tier.budget / GIB:.1f} -> {budget / GIB:.1f} GiB ({room})")
         tier.budget = budget
+        self.cache.ssd = tier
         if log:
-            log(f"  ssd tier: {listed} stored prefixes, {tier.used / GIB:.1f} of {tier.budget / GIB:.0f} GiB, {tier.block}-token blocks")
+            log(f"  ssd tier: {listed} stored prefixes, {tier.used / GIB:.1f} of {tier.budget / GIB:.1f} GiB, {tier.block}-token blocks")
 
     def cache_step(self, prefilling: bool = False) -> None:
         """Once per engine loop iteration: the prefix cache's background work

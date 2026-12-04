@@ -248,9 +248,13 @@ prefills from the L1 prefix as if the SSD copy never existed.
 The launcher points the tier at `$HIBANA_RESULTS/ssd/<target>` (one store per target; `HIBANA_SSD_DIR` moves it, e.g.
 to another drive). The directory is private (0700: tails hold token ids), one server holds it at a time (a second
 one disables its tier rather than share it), and a store on a tmpfs or ramfs is refused: it would sit in memory,
-which on a Spark is the GPU's. If a store cannot open, the server logs why and runs without the tier. The budget
-(`HIBANA_SSD_GIB`, default 200) never fills the drive: at startup it is capped to what is stored plus the free space
-beyond a reserve (a tenth of the drive, at most 64 GiB).
+which on a Spark is the GPU's. The budget (`HIBANA_SSD_GIB`, default 200) is capped once at startup, after the tier
+has listed its prefixes and deleted what it cannot use: to what is stored plus the drive's available space (what `df`
+reports) beyond a reserve of a tenth of the drive, at most 64 GiB, the same on every rank. The tier never grows into
+the reserve, but it keeps what is already stored, even on a drive with less than the reserve free. It trims to the
+budget once writes land, so writes in flight, and the shutdown backup until its trim, can go past it. If a store
+cannot open, or it holds nothing and its budget is below what the shortest prefix it keeps (4,096 tokens, below)
+takes on the drive, the server logs why and runs without the tier.
 
 The tier skips prefixes shorter than 4,096 tokens: each tail carries the recurrent snapshot (147 MiB per 27B prefix
 in FP32, 58 MiB with `HIBANA_SSM_STATE=int8`), and a short prefix re-prefills in about a second. A prompt's

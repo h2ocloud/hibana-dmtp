@@ -331,10 +331,11 @@ memory it would hold the same prefixes in the same DRAM.
 
 **SSD tier.** On in every profile (`HIBANA_SSD=0` turns it off), it is the only tier below the GPU pools: an
 evicted prefix of 4,096 tokens or more goes to `$HIBANA_RESULTS/ssd/<target>` (`HIBANA_SSD_DIR` moves it, e.g. to
-another drive; capacity `HIBANA_SSD_GIB`, default 200, never filling the drive) instead of being dropped,
-and its next request reads it back instead of prefilling again. At shutdown the server writes every cached prefix
-there, so stored prefixes survive restarts and reboots. `cache.ssd` in `/get_server_info` reports usage and
-restores; `hibana cache` prints the GPU cache and the SSD tier, or with nothing serving, what the store holds.
+another drive; capacity `HIBANA_SSD_GIB`, default 200, capped at startup to stay out of a reserve of the drive's free
+space, or off when that leaves no room) instead of being dropped, and its next request reads it back instead of
+prefilling again. At shutdown the server writes every cached prefix there, so stored prefixes survive restarts and
+reboots. `cache.ssd` in `/get_server_info` reports usage and restores; `hibana cache` prints the GPU cache and the SSD
+tier, or with nothing serving, what the store holds.
 Measure it on a real NVMe: a filesystem on a loop device without direct I/O caps reads near 1 GB/s and serves
 fresh data from the host page cache. How it works: [cache design](cache_design.md).
 

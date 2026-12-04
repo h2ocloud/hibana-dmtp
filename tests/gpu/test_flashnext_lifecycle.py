@@ -46,6 +46,7 @@ def runtime(tmp_path_factory):
         ex.capture_graphs(log=print)
         ex.warmup(log=print)
         ex.enable_ssd_tier(log=print)
+        assert ex.cache.ssd is not None and ex.cache.ssd.budget == 2**31
         # the test conversation is far shorter than the 4,096 tokens a backup needs and the 2,048 a restore must save
         ex.cache.ssd.min_tokens = ex.cache.ssd.min_hit = 1
     yield ex, SnapshotTokenizer(snap)

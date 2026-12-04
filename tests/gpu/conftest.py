@@ -23,6 +23,16 @@ def pytest_collection_modifyitems(config, items):
     items.sort(key=lambda item: item.module in users)
 
 
+@pytest.fixture(scope="module", autouse=True)
+def ssd_reserve_off():
+    """The suite's SSD tiers are 2 GiB scratch stores: they keep no reserve free (the unit tests cover it), so they
+    get their 2 GiB on a shared drive with less than 64 GiB free. Per module, so it ends before tests/unit runs."""
+    from hibana.cache import ssd
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ssd, "drive_reserve", lambda size: 0)
+        yield
+
+
 @pytest.fixture(scope="session")
 def qwen38():
     """The pinned 27B target, loaded once (about 12 s) for every module that builds an executor on it. A fixture may
