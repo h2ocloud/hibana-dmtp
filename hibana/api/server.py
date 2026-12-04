@@ -563,7 +563,8 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         kwargs, thinking = _template_kwargs(body, default_effort, req.thinking)
         tools = None if choice == "none" else req.tools
         try:
-            ids, in_reasoning, at, prompt_media = await _chat_prompt(req.messages, tools, thinking, kwargs, boundary, decode)
+            ids, in_reasoning, at, prompt_media = await _chat_prompt(
+                req.messages, messages_api.shown_tools(tools, req.deferred), thinking, kwargs, boundary, decode)
         except TemplateError as exc:
             raise InvalidRequest(f"the conversation cannot be rendered: {exc}")
         return req, tools, ids, in_reasoning, at, prompt_media

@@ -157,6 +157,38 @@ def test_media_in_a_tool_result_becomes_a_note(stream):
         {'type': 'text', 'text': '[document omitted: this model reads text only and cannot see it]'}]}
 
 
+def test_deferred_tools_load_through_tool_references():
+    """Claude Code's ToolSearch answers with tool_reference blocks (a 400 ended the session): each run
+    becomes the tools' definitions in the result, and deferred tools stay callable but out of the template's list,
+    so loading one keeps the rendered tool list and the cached prefix as they were."""
+    notebook = {'name': 'NotebookEdit', 'description': 'Edit a cell', 'defer_loading': True,
+                'input_schema': {'type': 'object', 'properties': {'cell': {'type': 'integer'}}}}
+    placeholder = {'name': 'DeferredToolPlaceholder', 'description': 'never call this tool', 'defer_loading': True,
+                   'input_schema': {'type': 'object', 'properties': {}}}
+    turns = [{'role': 'user', 'content': 'edit cell 2'},
+             {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 'toolu_1', 'name': 'ToolSearch',
+                                                'input': {'query': 'select:NotebookEdit,get_weather,Gone'}}]},
+             {'role': 'user', 'content': [
+                 {'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': [
+                     {'type': 'text', 'text': 'Found:'}, {'type': 'tool_reference', 'tool_name': 'NotebookEdit'},
+                     {'type': 'tool_reference', 'tool_name': 'get_weather'}, {'type': 'tool_reference', 'tool_name': 'Gone'}]},
+                 {'type': 'text', 'text': 'Tool loaded.'}]}]
+    call = CALL.replace('get_weather', 'NotebookEdit').replace('city', 'cell').replace('Paris', '2').replace(
+        '<parameter=days>\n2\n</parameter>\n', '')
+    response, _, tmpl = post(body(messages=turns, tools=[*TOOLS, notebook, placeholder], thinking={'type': 'disabled'}), call)
+    assert [t['function']['name'] for t in tmpl.render.call_args.kwargs['tools']] == ['get_weather']
+    fn = {'name': 'NotebookEdit', 'description': 'Edit a cell', 'parameters': notebook['input_schema']}
+    weather = {'name': 'get_weather', 'description': 'Weather for a city', 'parameters': TOOLS[0]['input_schema']}
+    assert rendered_messages(tmpl)[-2] == {'role': 'tool', 'tool_call_id': 'toolu_1', 'is_error': False, 'content': [
+        {'type': 'text', 'text': 'Found:'},
+        {'type': 'text', 'text': f'<functions>\n<function>{json.dumps(fn)}</function>\n<function>{json.dumps(weather)}</function>\n'
+                                 "[tool 'Gone' is not among the request's tools]\n</functions>"}]}
+    [block] = response.json()['content']  # a deferred tool's call is parsed against its schema
+    assert block['name'] == 'NotebookEdit' and block['input'] == {'cell': 2}
+    request = messages_api.parse_request(body(tools=[placeholder]))  # all deferred: listed, to teach the call format
+    assert messages_api.shown_tools(request.tools, request.deferred) == request.tools
+
+
 def test_cache_breakpoints_and_server_tools_are_recorded():
     request = messages_api.parse_request({
         'system': [{'type': 'text', 'text': 'a'}, {'type': 'text', 'text': 'b', 'cache_control': {'type': 'ephemeral'}}],

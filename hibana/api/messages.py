@@ -12,8 +12,12 @@ them). Otherwise images, and documents always, are rejected, except inside a
 short text note and the turn goes on (Claude Code read a PNG and quit on
 the 400); so does an image there that cannot be read.
 Custom tools become OpenAI function schemas; typed Anthropic tools (server
-tools such as web search) have no rendering and are dropped. Unknown
-top-level fields are ignored; unknown content blocks are rejected.
+tools such as web search) have no rendering and are dropped. A tool marked
+``defer_loading`` stays callable but is left out of the template's tool list:
+the model meets it where a ``tool_reference`` block in a tool result names
+it (Claude Code's ToolSearch), which becomes the tool's definition as text,
+as the API expands it. Loading a tool then leaves the cached prefix intact.
+Unknown top-level fields are ignored; unknown content blocks are rejected.
 
 Output goes the other way: reasoning becomes a ``thinking`` block, content a
 ``text`` block, and parsed calls ``tool_use`` blocks. The thinking signature
@@ -57,6 +61,7 @@ class MessagesRequest:
     # boundaries.
     cache_breakpoints: list[tuple] = field(default_factory=list)
     ignored_tools: int = 0  # typed (server) tools dropped from the schema list
+    deferred: frozenset[str] = frozenset()  # names of `defer_loading` tools: callable, not in the template's list
     stopped: object = None  # refusal_guard.Refusals when the server ends this turn itself
 
 
@@ -64,6 +69,9 @@ def parse_request(body: dict, images: bool = False) -> MessagesRequest:
     """Translate the prompt-shaping fields; raises InvalidRequest. `images`: the server reads image blocks."""
     breakpoints: list[tuple] = []
     messages: list[dict] = []
+    tool_marks: list[tuple] = []  # after the message breakpoints, in request order
+    tools, ignored, deferred = _tools(body.get("tools"), tool_marks)
+    catalog = {t["function"]["name"]: t["function"] for t in tools or []}
     system = body.get("system")
     if isinstance(system, list):
         parts = _text_parts(system, "system", ("system",), breakpoints, images)
@@ -96,14 +104,21 @@ def parse_request(body: dict, images: bool = False) -> MessagesRequest:
             messages.append({"role": turn["role"], "content": content})
         elif isinstance(content, list):
             if turn["role"] == "user":
-                messages += _user_turn(content, m, breakpoints, images)
+                messages += _user_turn(content, m, breakpoints, catalog, images)
             else:
                 messages += _assistant_turn(content, m, breakpoints, images)
         else:
             raise InvalidRequest(f"messages.{m}.content must be a string or a list of content blocks")
 
-    tools, ignored = _tools(body.get("tools"), breakpoints)
-    return MessagesRequest(messages, tools, _thinking(body.get("thinking")), breakpoints, ignored)
+    return MessagesRequest(messages, tools, _thinking(body.get("thinking")), breakpoints + tool_marks, ignored,
+                           deferred)
+
+
+def shown_tools(tools: list[dict] | None, deferred: frozenset[str]) -> list[dict] | None:
+    """The tools the template lists: all but the deferred ones, or all of them when every one is deferred, since the
+    template's tool list is where the model learns the call format."""
+    shown = [t for t in tools or [] if t["function"]["name"] not in deferred]
+    return shown or tools
 
 
 def tool_choice(body: dict) -> str:
@@ -160,7 +175,8 @@ def _image(block: dict, where: str) -> dict:
     return {"type": "image", "source": block["source"]}
 
 
-def _user_turn(blocks: list, m: int, breakpoints: list[tuple], images: bool = False) -> list[dict]:
+def _user_turn(blocks: list, m: int, breakpoints: list[tuple], catalog: dict[str, dict],
+               images: bool = False) -> list[dict]:
     """Text and image runs become user messages and tool results become tool messages, in order."""
     out: list[dict] = []
     text: list[dict] = []
@@ -177,7 +193,7 @@ def _user_turn(blocks: list, m: int, breakpoints: list[tuple], images: bool = Fa
                 text = []
             content = block.get("content")
             if isinstance(content, list):
-                content = _tool_content(content, f"{where}.content", images)
+                content = _tool_content(content, f"{where}.content", images, catalog)
             elif content is None:
                 content = ""
             elif not isinstance(content, str):
@@ -195,13 +211,20 @@ def _user_turn(blocks: list, m: int, breakpoints: list[tuple], images: bool = Fa
     return out
 
 
-def _tool_content(parts: list, where: str, images: bool) -> list[dict]:
-    """A tool result's blocks: text, images when the server reads them (api/media.py notes one it cannot read), and a
-    note for other media."""
-    out = []
+def _tool_content(parts: list, where: str, images: bool, catalog: dict[str, dict]) -> list[dict]:
+    """A tool result's blocks: text, images when the server reads them (api/media.py notes one it cannot read), a
+    note for other media, and its tool references as one <functions> block of the tools' definitions where the first
+    one was, the format Claude Code's ToolSearch tells the model to expect."""
+    out, refs, at = [], [], 0
     for p, part in enumerate(parts):
         kind = part.get("type") if isinstance(part, dict) else None
-        if images and kind == "image":
+        if kind == "tool_reference":
+            name = part.get("tool_name")
+            fn = catalog.get(name) if isinstance(name, str) else None
+            at = at if refs else len(out)
+            refs.append(f"<function>{json.dumps(fn, ensure_ascii=False)}</function>" if fn
+                        else f"[tool {name!r} is not among the request's tools]")
+        elif images and kind == "image":
             out.append({"type": "image", "source": part.get("source")})
         elif kind in _UNSUPPORTED_MEDIA:
             out.append({"type": "text", "text": media_note(kind, images)})
@@ -209,6 +232,8 @@ def _tool_content(parts: list, where: str, images: bool) -> list[dict]:
             raise InvalidRequest(f"{where}.{p}: only text blocks are supported here, got '{part['type']}'")
         else:
             out.append(_text(part, f"{where}.{p}"))
+    if refs:
+        out.insert(at, {"type": "text", "text": "<functions>\n" + "\n".join(refs) + "\n</functions>"})
     return out
 
 
@@ -244,12 +269,12 @@ def _assistant_turn(blocks: list, m: int, breakpoints: list[tuple], images: bool
     return [message]
 
 
-def _tools(tools, breakpoints: list[tuple]) -> tuple[list[dict] | None, int]:
+def _tools(tools, breakpoints: list[tuple]) -> tuple[list[dict] | None, int, frozenset[str]]:
     if tools is None:
-        return None, 0
+        return None, 0, frozenset()
     if not isinstance(tools, list):
         raise InvalidRequest("tools must be a list")
-    out, ignored = [], 0
+    out, ignored, deferred = [], 0, set()
     for i, tool in enumerate(tools):
         if not isinstance(tool, dict):
             raise InvalidRequest(f"tools.{i} must be an object")
@@ -264,9 +289,11 @@ def _tools(tools, breakpoints: list[tuple]) -> tuple[list[dict] | None, int]:
             fn["description"] = tool["description"]
         fn["parameters"] = schema
         out.append({"type": "function", "function": fn})
+        if tool.get("defer_loading"):
+            deferred.add(name)
         if tool.get("cache_control") is not None:
             breakpoints.append(("tools", i))
-    return out or None, ignored
+    return out or None, ignored, frozenset(deferred)
 
 
 # ---- responses ----
