@@ -142,11 +142,21 @@ class DecodeGraphs:
         pad = size - b
         if st["side"] is not None:
             self.ex.extras.fill(st["side"], side[0], None, side[1], b)
-        st["tokens"].copy_(torch.tensor(tokens + [0] * pad, dtype=torch.int64))
-        st["positions"].copy_(torch.tensor(positions + [0] * pad, dtype=torch.int64))
-        if st["rope_positions"] is not None:
-            st["rope_positions"].copy_(torch.tensor((rope_positions or positions) + [0] * pad, dtype=torch.int64))
-        st["slots"].copy_(torch.tensor(slots + [0] * pad, dtype=torch.int32))
+        # through pinned buffers: a copy from pageable memory synchronizes the stream (about 0.2-0.7 ms each on GB10).
+        # The step's sampled tokens are read back before the next run, so the buffers are free to overwrite.
+        host = st.get("host")
+        if host is None:
+            host = st["host"] = [torch.zeros(size, dtype=d, pin_memory=True)
+                                 for d in (torch.int64, torch.int64, torch.int64, torch.int32)]
+        inputs = [(st["tokens"], tokens), (st["positions"], positions), (st["rope_positions"], rope_positions or positions),
+                  (st["slots"], slots)]
+        for buf, (dst, values) in zip(host, inputs):
+            if dst is None:  # no M-RoPE positions on this target
+                continue
+            view = buf.numpy()
+            view[:b] = values
+            view[b:] = 0
+            dst.copy_(buf, non_blocking=True)
         st["out_pages"][:b].copy_(out_pages)
         if pad:
             st["out_pages"][b:].copy_(self.ex.kv_pool.pad_pages(pad))
