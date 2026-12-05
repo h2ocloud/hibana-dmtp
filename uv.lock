@@ -449,7 +449,7 @@ wheels = [
 
 [[package]]
 name = "hibana"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 default-groups = ["gb10"]
 dependencies = [
