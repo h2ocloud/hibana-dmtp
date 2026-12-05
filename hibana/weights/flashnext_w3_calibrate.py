@@ -61,6 +61,16 @@ class Covariances:
         self.cls.__call__ = self.original
 
 
+def flashnext_target():
+    """The Flash-Next-family target the calibration fits (HIBANA_TARGET: flashnext, the default here, or qwen4)."""
+    from hibana import target as targets
+    from hibana.engine.config import current
+    t = targets.get(current().target or "flashnext")
+    if t.family != "flashnext":
+        raise ValueError(f"HIBANA_TARGET={t.name}: these calibrations fit Flash-Next's architecture (flashnext, qwen4)")
+    return t
+
+
 @torch.inference_mode()
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -74,7 +84,7 @@ def main():
     from hibana.engine.executor import Executor
     from hibana.engine.sampler import SamplingParams
     from hibana.model.flashnext.model import FlashNext
-    from hibana.target import FLASHNEXT
+    target = flashnext_target()
     from hibana.weights.calibration_inputs import load_samples
     from hibana.weights.w3_calibration import quantize
     from hibana.weights.w3_checkpoint import FORMAT_VERSION, save_weight, sha256
@@ -82,8 +92,8 @@ def main():
     if (args.output / "manifest.json").exists():
         raise SystemExit("refusing to overwrite a finished calibration")
     args.output.mkdir(parents=True, exist_ok=True)
-    samples = load_samples(args.inputs, FLASHNEXT, args.limit, max_tokens=8192)
-    model = FlashNext(FLASHNEXT.snapshot_dir(), precision="bf16")
+    samples = load_samples(args.inputs, target, args.limit, max_tokens=8192)
+    model = FlashNext(target.snapshot_dir(), target=target, precision="bf16")
     ex = Executor(model, num_pages=40000, num_slots=8, max_context=32768, log=print)
     skip = re.compile(args.exclude) if args.exclude else None
     linears = [(n, l) for n, l in model.linears()
@@ -100,7 +110,7 @@ def main():
             ex.flush_cache()
             if (i + 1) % 16 == 0:
                 print(f"  covariances: {i + 1}/{len(samples)} samples ({time.perf_counter() - started:.0f}s)", flush=True)
-    manifest = {"format": FORMAT_VERSION, "target": FLASHNEXT.name, "target_revision": FLASHNEXT.model_revision,
+    manifest = {"format": FORMAT_VERSION, "target": target.name, "target_revision": target.model_revision,
                 "source": "checkpoint BF16 trunk", "inputs_sha256": sha256(args.inputs), "samples": len(samples),
                 "tokens": sum(map(len, samples)), "damping": args.damping, "exclude": args.exclude, "weights": {}, "reports": {}}
     for j, (name, lin) in enumerate(linears):

@@ -471,3 +471,25 @@ def test_the_draft_pages_get_a_directory_with_the_ssd_tier_off(env):
     assert s.ssd is None and s.engine_env(None)["HIBANA_SSD_DIR"] == str(s.results / "ssd" / "qwen38")
     assert "HIBANA_SSD_DIR" not in resolve(env, "27b", overrides={"HIBANA_SSD": "0", "HIBANA_DRAFT_PAGES": "0"}).engine_env(None)
     assert "HIBANA_SSD_DIR" not in resolve(env, "flashnext", overrides={"HIBANA_SSD": "0", "HIBANA_PROPOSER": "mtp"}).engine_env(None)
+
+
+def test_qwen4_serves_flashnext_profiles_with_its_nvfp4_experts(env):
+    s = resolve(env, "qwen4")
+    assert (s.target, s.port, s.service) == ("qwen4", 30008, "hibana-qwen4")
+    assert resolve(env, "35b").target == resolve(env, "qwen4-35b").target == "qwen4"
+    assert s.model_cache == s.hf_cache  # Flash-Next's own cache setting is Flash-Next's
+    for profile in ("exact", "fast", "throughput"):
+        p = resolve(env, "qwen4", profile)
+        assert p.get("HIBANA_W3_DECODE") == "0" and p.get("HIBANA_ACCEPT_DEFAULT") == "off"  # no 3-bit copies; greedy exact
+        assert p.get("HIBANA_FLASHNEXT_TRUNK") == ("bf16" if profile == "exact" else "fp8")
+        assert p.get("HIBANA_KV_FORMAT") == "nvfp4"  # the model's own K/V rounding
+    # each profile's drafter: DFlash2 in exact and fast, MTP in throughput; HIBANA_PROPOSER still decides
+    assert [resolve(env, "qwen4", p).proposer for p in ("exact", "fast", "throughput")] == ["dflash2", "dflash2", "mtp"]
+    assert resolve({**env, "HIBANA_PROPOSER": "mtp"}, "qwen4").proposer == "mtp"
+    assert (s.get("HIBANA_ACCEPT_SOFT"), s.get("HIBANA_MOE_KEEP"), s.get("HIBANA_MOE_BUDGET")) == ("0.5", "4", "24:64")
+    m = resolve({**env, "HIBANA_PROPOSER": "mtp"}, "qwen4")
+    assert (m.get("HIBANA_MOE_KEEP"), m.get("HIBANA_MOE_BUDGET")) == ("4", "12:64")
+    t = resolve(env, "qwen4", "throughput")
+    assert (t.get("HIBANA_MAX_BATCH"), t.get("HIBANA_SPEC_DEPTHS")) == ("128", "16:2,32:2,64:2,128:2")
+    with pytest.raises(ValueError, match="two Sparks|tensor parallel"):  # one Spark only
+        resolve(env, "qwen4", tp=2)

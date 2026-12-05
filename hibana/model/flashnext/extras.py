@@ -94,7 +94,6 @@ class FlashNextExtras:
         """`_verify_rows` column by column into `out` (device uint8 [B*(k+1), heads, row_bytes]): the pending
         tokens' rows while the first draft step runs, drafted token j's while step j+1 runs (`DraftColumns`),
         so only the last column's read follows the drafts. One upload from pinned memory."""
-        from hibana.model.flashnext.ple import ROW_BYTES
         b, heads = len(reqs), self.ple.heads
         if self.ple.resident is not None:  # the rows are in device memory: row ids per column, then one gather
             ids = torch.empty((b, k + 1, heads), dtype=torch.int64)
@@ -108,10 +107,10 @@ class FlashNextExtras:
             out.copy_(self.ple.device_rows(ids.reshape(-1, heads)))
             return
         if self._staging is None or self._staging.shape[0] < b * (k + 1):
-            self._staging = torch.empty((b * (k + 1), heads, ROW_BYTES), dtype=torch.uint8, pin_memory=self._staged is not None)
+            self._staging = torch.empty((b * (k + 1), heads, self.ple.row_bytes), dtype=torch.uint8, pin_memory=self._staged is not None)
         elif self._staged is not None:
             self._staged.synchronize()  # the previous upload has read the staging rows (it precedes the last verify)
-        host = self._staging[:b * (k + 1)].numpy().reshape(b, k + 1, heads, ROW_BYTES)
+        host = self._staging[:b * (k + 1)].numpy().reshape(b, k + 1, heads, self.ple.row_bytes)
         # each request's two tokens before the block, its pending token, then the drafted columns as they land
         seqs = np.empty((b, k + 3), dtype=np.int64)
         seqs[:, :3] = [self._history(r, r.context_len - 1) + [r.output_ids[-1]] for r in reqs]
@@ -159,11 +158,10 @@ class FlashNextExtras:
     # ---- CUDA graphs ----
     def buffers(self, rows: int) -> FlashNextSideInputs:
         """The static side inputs of a graph over `rows` rows."""
-        from hibana.model.flashnext.ple import ROW_BYTES
         d = self.device
         side = FlashNextSideInputs()
         if self.ple is not None:
-            side.ple_rows = torch.zeros((rows, self.ple.heads, ROW_BYTES), dtype=torch.uint8, device=d)
+            side.ple_rows = torch.zeros((rows, self.ple.heads, self.ple.row_bytes), dtype=torch.uint8, device=d)
         if self.budget:
             side.qsa_members = torch.zeros((rows, self.ratio), dtype=torch.int32, device=d)
             side.qsa_writes = torch.zeros(rows, dtype=torch.int32, device=d)

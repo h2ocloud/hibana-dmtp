@@ -282,3 +282,32 @@ def test_the_servers_effort_is_fixed_at_app_creation_and_reaches_every_templated
     assert off['enable_thinking'] is False and 'reasoning_effort' not in off
     on = asyncio.run(scenario({'reasoning_effort': 'low'}))
     assert on['enable_thinking'] is True and on['reasoning_effort'] == 'low'
+
+
+@pytest.mark.parametrize("effort,want", [("minimal", "low"), ("low", "low"), ("medium", "low"), ("high", "high"),
+                                         ("xhigh", "xhigh"), ("max", "xhigh")])
+def test_a_template_with_its_own_effort_levels_gets_them(effort, want):
+    """Qwen4's template reads xhigh, high, low and off (`Target.template_efforts`): no medium, high its default."""
+    from hibana.api.validation import _template_kwargs
+    from hibana.target import QWEN4
+    efforts = dict(QWEN4.template_efforts)
+    assert _template_kwargs({"reasoning_effort": effort}, efforts=efforts) == ({"reasoning_effort": want}, True)
+    assert _template_kwargs({"reasoning_effort": "none"}, efforts=efforts) == ({}, False)
+    assert _template_kwargs({"reasoning_effort": effort}) == ({"reasoning_effort": {"medium": "medium", "high": "xhigh",
+                                                                                  "max": "xhigh"}.get(effort, want)}, True)
+
+
+def test_a_template_with_its_own_effort_levels_reads_the_template_kwargs_effort_too():
+    """Qwen4's template raises on a level it does not know and on a level beside thinking off: chat_template_kwargs'
+    reasoning_effort goes through the same mapping, and "off" there is thinking off."""
+    from hibana.api.validation import _template_kwargs
+    from hibana.target import QWEN4
+    efforts = dict(QWEN4.template_efforts)
+    kwargs = lambda **k: _template_kwargs({"chat_template_kwargs": k}, efforts=efforts)  # noqa: E731
+    assert kwargs(reasoning_effort="off") == ({}, False)
+    assert kwargs(reasoning_effort="medium") == ({"reasoning_effort": "low"}, True)
+    assert kwargs(reasoning_effort="xhigh") == ({"reasoning_effort": "xhigh"}, True)
+    assert kwargs(reasoning_effort="off", enable_thinking=True) == ({}, True)  # the switch decides; the template's default level
+    assert kwargs(reasoning_effort="high", enable_thinking=False) == ({}, False)
+    # the other templates keep chat_template_kwargs' reasoning_effort as sent
+    assert _template_kwargs({"chat_template_kwargs": {"reasoning_effort": "off"}}) == ({"reasoning_effort": "off"}, True)

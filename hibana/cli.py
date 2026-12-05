@@ -5,6 +5,7 @@
     hibana serve nemotron            # Nemotron-3.5-Super (120B-A12B, NVFP4) on :30005, one Spark
     hibana serve bolt                # Nemotron-3.5-Bolt (74B-A9B, packed) on :30006, one Spark
     hibana serve inkling             # Inkling-2-Mini (26B-A3.4B, looped) on :30007, one Spark
+    hibana serve qwen4               # Qwen4-35B-A3B on :30008, one Spark
     hibana serve 27b --tp 2          # tensor-parallel on two DGX Sparks
     hibana chat                      # chat with whichever target is serving
     hibana launch claude             # Claude Code (or opencode, aider) set up for the serving target
@@ -166,7 +167,7 @@ def engine_parser() -> argparse.ArgumentParser:
     return p
 
 
-def add_target(p: argparse.ArgumentParser, help: str = "27b, flashnext, nemotron (Super), bolt (Nemotron Bolt) or inkling (Inkling-2-Mini)") -> None:
+def add_target(p: argparse.ArgumentParser, help: str = "27b, flashnext, nemotron (Super), bolt (Nemotron Bolt), inkling (Inkling-2-Mini) or qwen4 (Qwen4-35B-A3B)") -> None:
     p.add_argument("target", nargs="?", choices=TARGET_CHOICES, metavar="TARGET", help=help)
 
 
@@ -175,7 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     p = sub.add_parser("serve", help="serve a model (in the foreground; --detach for a background service)")
-    add_target(p, "27b, flashnext, nemotron (Super), bolt (Nemotron Bolt) or inkling (Inkling-2-Mini); default: HIBANA_TARGET")
+    add_target(p, "27b, flashnext, nemotron (Super), bolt (Nemotron Bolt), inkling (Inkling-2-Mini) or qwen4 (Qwen4-35B-A3B); default: HIBANA_TARGET")
     g = p.add_mutually_exclusive_group()
     for name in PROFILE_NAMES:
         g.add_argument(f"--{name}", dest="profile", action="store_const", const=name, help=PROFILE_HELP[name])

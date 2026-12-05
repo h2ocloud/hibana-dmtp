@@ -58,11 +58,9 @@ def source_hash() -> str:
 
 def load(args):
     from hibana import target as targets
-    from hibana.api.chat_template import ChatTemplate
     from hibana.cache.spec_budget import SpecConfig
     from hibana.engine import config
     from hibana.engine.executor import Executor
-    from hibana.tokenizer import SnapshotTokenizer
 
     cfg = config.EngineConfig.from_env().replace(spec=str(args.spec))
     config.install(cfg)
@@ -79,7 +77,7 @@ def load(args):
             "torch": torch.__version__, "device": torch.cuda.get_device_name(), "load_s": round(time.perf_counter() - started, 1),
             "spec": {"proposer": args.proposer, "depth": args.spec, "verify_state": args.verify_state,
                      "draft_precision": args.draft_precision, "draft": args.draft}}
-    return model, ex, SnapshotTokenizer(snap), ChatTemplate(snap, served.template_defaults, served.chat_format), info
+    return model, ex, served.tokenizer(snap), served.chat_template(snap), info
 
 
 # ---------------------------------------------------------------- layer 2

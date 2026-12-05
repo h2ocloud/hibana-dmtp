@@ -663,6 +663,13 @@ struct InklingShape {
   static constexpr float GATE_CAP = 4.f, UP_CAP = 25.f;
   static constexpr int N1 = 2 * I;
 };
+// Qwen4-35B-A3B: Flash-Next's gated experts at H 2048, I 512, top 8 of 256.
+struct Qwen4Shape {
+  static constexpr int H = 2048, I = 512, TOPK = 8;
+  static constexpr bool GATED = true;
+  static constexpr bool SOFTCAP = false;
+  static constexpr int N1 = 2 * I;
+};
 struct NemotronShape {
   static constexpr int H = 1024, I = 2688, TOPK = 22;
   static constexpr bool GATED = false;  // fc1 rows: up alone (I), h = relu(up)^2
@@ -1384,6 +1391,8 @@ torch::Tensor w3_moe(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, 
     return run<FlashNextShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
   if (width == InklingShape::H && fc1 == InklingShape::N1)
     return run<InklingShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
+  if (width == Qwen4Shape::H && fc1 == Qwen4Shape::N1)
+    return run<Qwen4Shape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
   if (width == NemotronShape::H && fc1 == NemotronShape::N1)
     return run<NemotronShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
   TORCH_CHECK(false, "w3_moe: no expert geometry with x width ", width, " and ", fc1, " fc1 rows per expert");

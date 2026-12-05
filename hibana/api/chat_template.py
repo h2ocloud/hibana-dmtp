@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import jinja2
@@ -30,23 +31,28 @@ def _tojson(value, ensure_ascii=False, indent=None, separators=None, sort_keys=F
 
 
 class ChatTemplate:
-    def __init__(self, snap: Path, defaults: tuple[tuple[str, object], ...] = (), chat_format: str = "qwen"):
+    def __init__(self, snap: Path, defaults: tuple[tuple[str, object], ...] = (), chat_format: str = "qwen",
+                 efforts: tuple[tuple[str, str], ...] = ()):
         """`chat_format` (`Target.chat_format`): "inkling" renders with transformers' template dialect (its `tojson`
         arguments and `generation` blocks) and turns `enable_thinking` into the template's `reasoning_effort`."""
         self.defaults = dict(defaults)  # the target's template variables; a render's own kwargs win
         self.chat_format = chat_format
+        self.efforts = dict(efforts) or None  # client effort -> the template's reasoning_effort (api/validation._EFFORT otherwise)
         inkling = chat_format == "inkling"
+        source = (snap / "chat_template.jinja").read_text()
+        # transformers' dialect (its `tojson` arguments and `generation` blocks) for Inkling's template and any written
+        # for it (Qwen4's tokenizer-compat template marks its trainable spans with `generation`)
+        transformers = inkling or re.search(r"{%-?\s*generation\b", source) is not None
         env = jinja2.Environment(
             loader=jinja2.BaseLoader(),
             trim_blocks=True,
             lstrip_blocks=True,
             keep_trailing_newline=True,
-            extensions=["jinja2.ext.loopcontrols", *([Generation] if inkling else [])],
+            extensions=["jinja2.ext.loopcontrols", *([Generation] if transformers else [])],
             undefined=jinja2.Undefined,
         )
         env.globals["raise_exception"] = _raise_exception
-        env.filters["tojson"] = _tojson if inkling else jinja2.filters.do_tojson if hasattr(jinja2.filters, "do_tojson") else None
-        source = (snap / "chat_template.jinja").read_text()
+        env.filters["tojson"] = _tojson if transformers else jinja2.filters.do_tojson if hasattr(jinja2.filters, "do_tojson") else None
         self._template = env.from_string(source)
         # Nemotron's templates take no reasoning_effort, only medium_effort (its "{reasoning effort: efficient}" line):
         # there a client's low or medium effort sets it, and high keeps the template's full reasoning

@@ -63,7 +63,10 @@ def target(tmp_path, monkeypatch):
     (snap / "chat_template.jinja").write_text(
         "{% for m in messages %}<|im_start|> {{ m.role }} {% if m.reasoning_content %}<think> {{ m.reasoning_content }} </think> "
         "{% endif %}{{ m.content }} <|im_end|> {% endfor %}")
-    t = SimpleNamespace(name="toy", model_revision="rev", template_defaults=(), snapshot_dir=lambda: snap)
+    from hibana.api.chat_template import ChatTemplate
+    from hibana.tokenizer import SnapshotTokenizer
+    t = SimpleNamespace(name="toy", model_revision="rev", template_defaults=(), snapshot_dir=lambda: snap, tokenizer_dir="",
+                        tokenizer=SnapshotTokenizer, chat_template=ChatTemplate)
     from hibana import target as targets
     monkeypatch.setattr(targets, "get", lambda name: t)
     return t
@@ -86,7 +89,7 @@ def test_build_packs_short_turns_and_cuts_long_ones(tmp_path, target):
     with pytest.raises(SystemExit, match="between 1 and 20"):
         inputs.load_samples(out, target, max_tokens=20)
     with pytest.raises(SystemExit, match="for other"):
-        inputs.load_samples(out, SimpleNamespace(name="other", snapshot_dir=target.snapshot_dir))
+        inputs.load_samples(out, SimpleNamespace(name="other", snapshot_dir=target.snapshot_dir, tokenizer_dir=""))
     (target.snapshot_dir() / "tokenizer.json").write_text((target.snapshot_dir() / "tokenizer.json").read_text() + " ")
     with pytest.raises(SystemExit, match="another toy tokenizer"):
         inputs.load_samples(out, target)

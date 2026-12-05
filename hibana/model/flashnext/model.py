@@ -60,13 +60,16 @@ class DecoderLayer:
         return (self.attn_hc.bytes + self.mlp_hc.bytes + self.mixer.bytes + self.moe.bytes + (self.ple.bytes if self.ple else 0))
 
     def forward(self, hyper: torch.Tensor, input_ids: torch.Tensor, ctx: ForwardContext, eos: int, normed=None,
-                then: "DecoderLayer | None" = None):
+                then: "DecoderLayer | None" = None, tap: tuple[dict, int] | None = None):
         """-> (hyper', its norm under the next layer's attention hyper-connection or None). `normed` is this layer's
-        from the previous layer; `then` the next layer, whose norm the last combine computes when no PLE comes between."""
+        from the previous layer; `then` the next layer, whose norm the last combine computes when no PLE comes between.
+        `tap` (features, key): this layer's attention input stored there, as new storage (`Target.draft_features`)."""
         if self.ple is not None:
             hyper = hyper + self.ple.forward(hyper, input_ids, ctx, eos)
             normed = None
         h, res = self.attn_hc.mix(hyper, normed)
+        if tap is not None:
+            tap[0][tap[1]] = h.clone()
         # The mixer's and the experts' last projections are row-parallel: sum the ranks' partial outputs.
         h = all_reduce(self.mixer.forward(h, ctx))
         hyper, normed = self.attn_hc.combine(h, res, then=self.mlp_hc)
@@ -253,15 +256,20 @@ class FlashNext:
             out["embed"] = x
             out["layers"] = []
         normed = None
+        # A block drafter's features: the mean of a layer's output streams, or (Qwen4's DFlash2) the next layer's
+        # attention input, the streams as that layer's hyper-connection mixes them (SGLang's Qwen4 capture)
+        attn_input = self.target.draft_features == "attn_input"
         for i, layer in enumerate(self.layers):
             then = self.layers[i + 1] if i + 1 < len(self.layers) else None
             tapped = layer.index == ctx.feature_request.queries
             if tapped:
                 layer.mixer.tap = out.setdefault("features", {})
-            hyper, normed = layer.forward(hyper, input_ids, ctx, self.eos, normed, then)
+            tap = (out.setdefault("features", {}), layer.index - 1) \
+                if attn_input and layer.index - 1 in ctx.feature_request.layers else None
+            hyper, normed = layer.forward(hyper, input_ids, ctx, self.eos, normed, then, tap)
             if tapped and ctx.mode == "verify" and layer.mixer.signal is not None:
                 layer.mixer.signal()
-            if layer.index in ctx.feature_request.layers:
+            if layer.index in ctx.feature_request.layers and not attn_input:
                 if "features" not in out:
                     out["features"] = {}
                 # A block drafter reads the mean of the layer's output streams (SGLang's capture for this model's

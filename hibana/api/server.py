@@ -68,6 +68,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     default_effort = current().reasoning_effort  # HIBANA_REASONING_EFFORT: requests that set neither thinking nor an effort
     markers = media.Markers(tok, vision) if vision is not None else None
     chat_format = getattr(tmpl, "chat_format", "qwen")  # how the target frames a turn (`Target.chat_format`)
+    efforts = getattr(tmpl, "efforts", None)  # the template's own effort levels (`Target.template_efforts`)
 
     def chat_detok(stop) -> Detokenizer:
         """A chat reply's detokenizer: Inkling frames its turn with special tokens the parser reads as text."""
@@ -415,7 +416,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         if not messages:
             raise HTTPException(400, "messages required")
         messages = _text_only(messages, images=vision is not None)
-        kwargs, thinking = _template_kwargs(body, default_effort)
+        kwargs, thinking = _template_kwargs(body, default_effort, efforts=efforts)
         tools = None if body.get("tool_choice") == "none" else body.get("tools")  # "none": generate without tool schemas
         messages, stopped = _guard(messages, body)
         if stopped is not None:
@@ -560,7 +561,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                                                                                     list[int], bool, int, tuple]:
         req = messages_api.parse_request(body, images=vision is not None)
         req.messages, req.stopped = _guard(req.messages, body)
-        kwargs, thinking = _template_kwargs(body, default_effort, req.thinking)
+        kwargs, thinking = _template_kwargs(body, default_effort, req.thinking, efforts)
         tools = None if choice == "none" else req.tools
         try:
             ids, in_reasoning, at, prompt_media = await _chat_prompt(
@@ -852,8 +853,7 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
     from hibana.engine.executor import Executor
     from hibana.engine.scheduler import SchedulerConfig
     snap = served.snapshot_dir()
-    tok = SnapshotTokenizer(snap)
-    tmpl = ChatTemplate(snap, served.template_defaults, served.chat_format)
+    tok, tmpl = served.tokenizer(snap), served.chat_template(snap)
     log(f"loading {served.name}: {served.model_id}@{served.model_revision[:8]}")
     model = targets.load_model(served, snap, log=log)
     from hibana.engine.config import current

@@ -75,7 +75,7 @@ def test_gather_reads_rows_out_of_the_page_cache(table):
 
 
 class _Hash:
-    ngram, heads_per_ngram, heads = 3, 2, 4
+    ngram, heads_per_ngram, heads, row_bytes = 3, 2, 4, ROW_BYTES
     multipliers = torch.tensor([1000003, 999983, 1000033], dtype=torch.int64)
     vocab_sizes = torch.tensor([53, 59, 61, 67], dtype=torch.int64)
     offsets = torch.tensor([0, 53, 112, 173], dtype=torch.int64)

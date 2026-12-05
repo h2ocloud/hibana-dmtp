@@ -156,7 +156,7 @@ CATEGORIES = ("chat", "code", "math", "prose", "structured")
 def main() -> int:
     global URL
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
-    ap.add_argument("--target", choices=("flashnext", "27b", "qwen38", "nemotron", "bolt"), required=True)
+    ap.add_argument("--target", choices=("flashnext", "27b", "qwen38", "nemotron", "bolt", "qwen4"), required=True)
     ap.add_argument("--pr", required=True, help="the branch, commit or ref to measure")
     ap.add_argument("--base", default="origin/main")
     ap.add_argument("--name", help="run directory name (default: the PR ref's short commit)")

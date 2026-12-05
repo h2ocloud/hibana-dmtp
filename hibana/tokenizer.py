@@ -10,8 +10,17 @@ from tokenizers import Tokenizer
 
 
 class SnapshotTokenizer:
-    def __init__(self, snap: Path):
+    def __init__(self, snap: Path, text_tokens: tuple[str, ...] = ()):
+        """`text_tokens`: added tokens that decode as text even where the vocabulary marks them special (Qwen4's
+        tokenizer-compat marks <think> and <tool_call> special, which the Qwen3.8 vocabularies do not, so a decode that
+        skips special tokens dropped the tags the reply parsers split on)."""
         self._tok = Tokenizer.from_file(str(snap / "tokenizer.json"))
+        if text_tokens:
+            spec = json.loads(self._tok.to_str())
+            for t in spec["added_tokens"]:
+                if t["content"] in text_tokens:
+                    t["special"] = False
+            self._tok = Tokenizer.from_str(json.dumps(spec))
 
     def encode(self, text: str) -> list[int]:
         # The chat template already carries every special token, so never add any.

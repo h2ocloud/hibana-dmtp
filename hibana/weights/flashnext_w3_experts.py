@@ -44,23 +44,24 @@ def capture(args) -> None:
     from hibana.engine.sampler import SamplingParams
     from hibana.model.flashnext.model import FlashNext
     from hibana.model.flashnext.moe import MoeLayer
-    from hibana.target import FLASHNEXT
+    from hibana.weights.flashnext_w3_calibrate import flashnext_target
+    target = flashnext_target()
     from hibana.weights.calibration_inputs import load_samples
     install(current().replace(flashnext_trunk="fp8", w3_decode=False, w3_checkpoint=None, flashnext_experts="nvfp4"))
     out = args.activations
     if (out / "capture.json").exists():
         raise SystemExit("refusing to overwrite a finished capture")
     out.mkdir(parents=True, exist_ok=True)
-    samples = load_samples(args.inputs, FLASHNEXT, args.limit, max_tokens=8192)
+    samples = load_samples(args.inputs, target, args.limit, max_tokens=8192)
     skip, done_rows = 0, 0
     if args.resume:  # an interrupted capture: every layer file holds the same whole samples; continue after them
         sizes = {p.stat().st_size for p in out.glob("layer*.bin")}
         if len(sizes) != 1:
             raise SystemExit(f"cannot resume: layer files differ in size {sorted(sizes)}")
-        done_rows = sizes.pop() // (2 * FLASHNEXT.hidden_size)
+        done_rows = sizes.pop() // (2 * target.hidden_size)
         skip = resume_point([len(s) for s in samples], done_rows)
         print(f"resuming after {skip} samples ({done_rows} rows)", flush=True)
-    model = FlashNext(FLASHNEXT.snapshot_dir(), precision="fp8")
+    model = FlashNext(target.snapshot_dir(), target=target, precision="fp8")
     ex = Executor(model, num_pages=args.pages, num_slots=4, max_context=8192, log=print)
     index = {id(layer.moe): layer.index for layer in model.layers}
     files = {i: open(out / f"layer{i:02d}.bin", "ab" if skip else "wb") for i in index.values()}
@@ -96,7 +97,7 @@ def capture(args) -> None:
     if len(set(rows.values())) != 1:
         raise SystemExit(f"layers saw different row counts: {sorted(set(rows.values()))}")
     meta = {"inputs_sha256": hashlib.sha256(args.inputs.read_bytes()).hexdigest(), "samples": len(samples),
-            "rows": rows[0], "hidden": FLASHNEXT.hidden_size, "dtype": "bfloat16", "layers": sorted(rows),
+            "rows": rows[0], "hidden": target.hidden_size, "dtype": "bfloat16", "layers": sorted(rows),
             "trunk": "fp8", "experts": "nvfp4", "seconds": round(time.perf_counter() - started, 1)}
     (out / "capture.json").write_text(json.dumps(meta, indent=1))
     print(f"captured {rows[0]} rows per layer from {len(samples)} samples -> {out}", flush=True)
@@ -236,12 +237,13 @@ def route(x: torch.Tensor, router: torch.Tensor, topk: int):
 def fit(args) -> None:
     from hibana.kernels import w3, w3_moe
     from hibana.model.flashnext.moe import load_nvfp4_experts
-    from hibana.target import FLASHNEXT
+    from hibana.weights.flashnext_w3_calibrate import flashnext_target
+    target = flashnext_target()
     from hibana.weights.safetensors import SnapshotWeights
     from hibana.weights.w3_checkpoint import CalibratedWeights, save_weight, sha256
     torch.backends.cuda.matmul.allow_tf32 = False
 
-    source = CalibratedWeights(args.source, revision=FLASHNEXT.model_revision)
+    source = CalibratedWeights(args.source, revision=target.model_revision)
     if source.expert_layers():
         raise SystemExit("the source checkpoint already carries experts")
     partial = args.output.with_name(args.output.name + ".partial")
@@ -261,11 +263,11 @@ def fit(args) -> None:
                 weights[name] = entry
 
     dev = torch.device("cuda")
-    w = SnapshotWeights(FLASHNEXT.snapshot_dir())
-    layers = [int(v) for v in args.layers.split(",")] if args.layers else list(range(FLASHNEXT.num_layers))
+    w = SnapshotWeights(target.snapshot_dir())
+    layers = [int(v) for v in args.layers.split(",")] if args.layers else list(range(target.num_layers))
     levels = w3._codebook(args.codebook)
     ratios = w3_moe.RATIOS
-    E, I, H, K = FLASHNEXT.num_experts, FLASHNEXT.moe_intermediate_size, FLASHNEXT.hidden_size, FLASHNEXT.experts_per_token
+    E, I, H, K = target.num_experts, target.moe_intermediate_size, target.hidden_size, target.experts_per_token
     order = w3_moe.fc1_order(I, dev)
     stats_path = args.output.with_name(args.output.name + ".stats.json")
     stats = json.loads(stats_path.read_text()) if stats_path.is_file() else {}
@@ -367,7 +369,7 @@ def fit(args) -> None:
         torch.cuda.empty_cache()
         print(f"layer {i}: " + ", ".join(f"{k} {v}" for k, v in layer_stats.items()) + f" ({time.perf_counter() - started:.0f}s)", flush=True)
 
-    if any(f"layers.{i}.experts.w13" not in weights for i in range(FLASHNEXT.num_layers)):
+    if any(f"layers.{i}.experts.w13" not in weights for i in range(target.num_layers)):
         print("partial run: no manifest written", flush=True)
         return
     keys = [k for k in next(iter(stats.values())) if k.startswith(("cheap_", "gptq_"))]

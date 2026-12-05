@@ -66,6 +66,18 @@ def test_inkling_softcapped_experts(m):
     matches_reference(experts, x, ids, weights)
 
 
+@pytest.mark.parametrize("m", [1, 5, 16, 64, 200])
+def test_qwen4_experts(m):
+    """Qwen4's geometry (2048 wide, 512 inner, top 8): Flash-Next's gated experts in the kernel's `Qwen4Shape`."""
+    experts = random_experts(2048, 512, seed=11)
+    assert w3_moe.gated(experts) and not w3_moe.softcapped(experts)
+    torch.manual_seed(700 + m)
+    x = torch.randn(m, 2048, device="cuda", dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(E, device="cuda")[:8] for _ in range(m)]).to(torch.int32)
+    weights = torch.softmax(torch.randn(m, 8, device="cuda"), -1)
+    matches_reference(experts, x, ids, weights)
+
+
 @pytest.mark.parametrize("k", [1, 5, 9])
 @pytest.mark.parametrize("m", [1, 5, 64, 200])  # 200 rows x 5: 1,000 pairs, sorted outside the kernel
 def test_fewer_experts_per_row(experts, m, k):

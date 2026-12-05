@@ -35,7 +35,7 @@ def _load(graphs: bool = True, spec: int = 0) -> tuple[Qwen38, Executor, Snapsho
     print(f"  warmup {time.perf_counter() - started:.1f}s")
     ex.enable_ssd_tier(log=print)
     ex.timing = True  # CLI benchmarks report synchronized prefill/decode wall time
-    return model, ex, SnapshotTokenizer(snap)
+    return model, ex, target.tokenizer(snap)
 
 
 def generate_cli(prompts_path: str, name: str, max_new_tokens: int, temperature: float, graphs: bool = True) -> int:

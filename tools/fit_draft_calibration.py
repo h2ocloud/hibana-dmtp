@@ -30,9 +30,7 @@ from hibana.cache.spec_budget import SpecConfig  # noqa: E402
 from hibana.engine.config import current, install  # noqa: E402
 from hibana.engine.depth import FixedDepth  # noqa: E402
 from hibana.engine.executor import Executor  # noqa: E402
-from hibana.engine.prompts import ChatTemplate  # noqa: E402
 from hibana.engine.sampler import SamplingParams  # noqa: E402
-from hibana.tokenizer import SnapshotTokenizer  # noqa: E402
 
 CHATS = [
     "Write a Python class implementing an LRU cache, with unit tests.",
@@ -100,7 +98,7 @@ def main() -> int:
     cfg = install(current().replace(spec_policy="fixed"))  # every round at the full depth, recorded by `Recorder`
     target = targets.get(cfg.target)
     snap = target.snapshot_dir()
-    tok, template = SnapshotTokenizer(snap), ChatTemplate(snap)
+    tok, template = target.tokenizer(snap), target.chat_template(snap)
     prompts = [tok.encode(template.render([{"role": "user", "content": c}], enable_thinking=False)) for c in CHATS]
     prompts += [benchmark_workloads.materialize(tok.encode, case, args.workload_tokens) for case in benchmark_workloads.WORKLOADS]
     spec = int(cfg.spec or 15)

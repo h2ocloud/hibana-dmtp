@@ -17,28 +17,27 @@ def chat(tok, text: str) -> list[int]:
     return tok.encode(f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
 
 
-def numerics():
+def numerics(name: str):
     from hibana.engine import config
-    return config.using(config.current().replace(target="flashnext", w3_decode=False, w3_checkpoint=None, ssd=False))
+    return config.using(config.current().replace(target=name, w3_decode=False, w3_checkpoint=None, ssd=False))
 
 
-@pytest.fixture(scope="module")
-def flashnext():
+@pytest.fixture(scope="module", params=["flashnext", "qwen4"])
+def flashnext(request):
     from hibana.proposers.factory import draft_snapshot
-    from hibana.tokenizer import SnapshotTokenizer
-    target = targets.get("flashnext")
-    with numerics():
+    target = targets.get(request.param)
+    with numerics(target.name):
         try:
             snap = target.snapshot_dir()
         except FileNotFoundError as exc:
             pytest.skip(str(exc))
         if not (draft_snapshot("dflash2", None, target) / "model.safetensors").is_file():
-            pytest.skip("the pinned Flash-Next DFlash2 draft is not in the model cache: %s@%s" % target.draft_pin("dflash2"))
+            pytest.skip("the pinned %s DFlash2 draft is not in the model cache: %s@%s" % (target.name, *target.draft_pin("dflash2")))
         gc.collect()
         torch.cuda.empty_cache()
         model = targets.load_model(target, snap)
         torch.cuda.empty_cache()
-    yield model, SnapshotTokenizer(snap)
+    yield model, target.tokenizer(snap)
     del model
     gc.collect()
     torch.cuda.empty_cache()
@@ -49,7 +48,7 @@ def runtime(flashnext):
     from hibana.cache.spec_budget import SpecConfig
     from hibana.engine.executor import Executor
     model, tok = flashnext
-    with numerics():
+    with numerics(model.target.name):
         # the served shape: 9 drafts, one request verifying 9 and several 7, and throughput's 3; each round drafts only
         # the block it verifies (short drafts)
         ex = Executor(model, log=print, max_batch=4, max_context=32768, spec_config=SpecConfig("dflash2", 9, "reconstruct", "fp8", None))
@@ -66,20 +65,25 @@ def runtime(flashnext):
 
 @torch.inference_mode()
 @pytest.mark.parametrize("length", [40, 1500])  # the narrow and the wide (hyper_prefill) paths
-def test_taps_are_the_mean_of_each_layers_output_streams(flashnext, length):
+def test_taps_are_each_layers_output_as_the_draft_reads_it(flashnext, length):
     from hibana.benchmark_workloads import frozen_source
     from hibana.engine.context import scratch_prefill_context
     from hibana.engine.contracts import FeatureRequest
     model, tok = flashnext
     ids = torch.tensor(tok.encode(frozen_source())[:length], device=model.device)
     ctx = scratch_prefill_context(length, model.device)
-    ctx.feature_request = FeatureRequest(layers=(5, 25, 45))
+    taps = (5, 25, model.target.num_layers - 3)
+    ctx.feature_request = FeatureRequest(layers=taps)
     out = model.forward(ids, ctx, capture=True)
-    assert set(out["features"]) == {5, 25, 45}
+    assert set(out["features"]) == set(taps)
     hc, h = model.target.hc_count, model.target.hidden_size
     for layer, feature in out["features"].items():
         stream = out["layers"][layer][0]  # layer L's completed output, as the drafter's SGLang capture reads it
-        assert torch.equal(feature, stream.unflatten(-1, (hc, h)).float().mean(-2).to(torch.bfloat16))
+        if model.target.draft_features == "attn_input":  # Qwen4: the next layer's mix of it (norm recomputed here)
+            expected = model.layers[layer + 1].attn_hc.mix(stream)[0].float()
+            assert float((feature.float() - expected).norm() / expected.norm()) < 1e-2
+        else:
+            assert torch.equal(feature, stream.unflatten(-1, (hc, h)).float().mean(-2).to(torch.bfloat16))
         assert feature.data_ptr() != stream.data_ptr()
     assert "features" not in model.forward(ids, scratch_prefill_context(length, model.device))
 

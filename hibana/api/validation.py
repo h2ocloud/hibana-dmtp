@@ -105,22 +105,37 @@ def _stops(body: dict) -> list[str]:
 _EFFORT = {"minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh"}
 
 
-def _template_kwargs(body: dict, default_effort: str = "", thinking: bool | None = None) -> tuple[dict, bool]:
+def _template_kwargs(body: dict, default_effort: str = "", thinking: bool | None = None,
+                     efforts: dict[str, str] | None = None) -> tuple[dict, bool]:
     """chat_template_kwargs without enable_thinking, and the thinking switch.
 
     An explicit switch decides first: `thinking` (the Messages API's), else `chat_template_kwargs.enable_thinking`.
     Otherwise the client's effort level (OpenAI `reasoning_effort`, Anthropic `output_config.effort`), else the
     server's `default_effort` (HIBANA_REASONING_EFFORT), does: "none" is thinking off, any other level thinking on at
     that level; neither (or an unknown level) is thinking on at the template's default. The level reaches the
-    template only with thinking on, and not over chat_template_kwargs' own reasoning_effort."""
+    template only with thinking on, and not over chat_template_kwargs' own reasoning_effort. `efforts` replaces the
+    client-to-template mapping for a template with other levels (`Target.template_efforts`); such a template refuses
+    a level it does not know and a level beside thinking off, so chat_template_kwargs' reasoning_effort is read the
+    same way there: "off" or "none" is thinking off unless a switch says on, a client level becomes the template's,
+    and no level is passed with thinking off."""
     kwargs = dict(body.get("chat_template_kwargs") or {})
     config = body.get("output_config")
     effort = body.get("reasoning_effort") or (config.get("effort") if isinstance(config, dict) else None)
     effort = effort.lower() if isinstance(effort, str) and effort.lower() in REASONING_EFFORTS else default_effort
     switch = kwargs.pop("enable_thinking", None)
+    own = kwargs.get("reasoning_effort")
+    if efforts and isinstance(own, str):
+        if own.lower() in ("off", "none"):
+            del kwargs["reasoning_effort"]
+            effort = "none"
+        else:
+            kwargs["reasoning_effort"] = efforts.get(own.lower(), own)
     thinking = bool(thinking if thinking is not None else switch if switch is not None else effort != "none")
-    if thinking and "reasoning_effort" not in kwargs and effort in _EFFORT:
-        kwargs["reasoning_effort"] = _EFFORT[effort]
+    if efforts and not thinking:
+        kwargs.pop("reasoning_effort", None)
+    efforts = efforts or _EFFORT
+    if thinking and "reasoning_effort" not in kwargs and effort in efforts:
+        kwargs["reasoning_effort"] = efforts[effort]
     return kwargs, thinking
 
 

@@ -661,7 +661,7 @@ def parse_env(items: list[str]) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--target", choices=("flashnext", "qwen38", "inkling"), required=True)
+    ap.add_argument("--target", choices=("flashnext", "qwen38", "inkling", "qwen4"), required=True)
     ap.add_argument("--name", required=True, help="candidate name (the output directory: <date>-lossy-gate-<name>)")
     ap.add_argument("--profile", choices=PROFILE_NAMES, default="exact", help="the candidate's serving profile")
     ap.add_argument("--env", action="append", default=[], help="HIBANA_KEY=VALUE override of the candidate (repeatable)")
