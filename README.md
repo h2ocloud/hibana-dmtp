@@ -54,7 +54,7 @@ uv run hibana serve flashnext --tp 2    # on two Sparks linked by their ConnectX
 ```
 
 - **Download:** 186 GB, the model (135 GB) and its 3-bit copy (51 GB)
-- **Input:** text
+- **Input:** text, and images with `HIBANA_VISION=1` ([images](docs/api.md#images))
 - **Draft:** its own MTP head, or the DFlash2 drafter on one Spark (`HIBANA_PROPOSER=dflash2`)
 - **Checkpoints:** [RadixArk/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4),
   [3-bit copy](https://huggingface.co/yemara/Qwen3.8-Flash-Next-NVFP4-sharar-w3-qad)
@@ -73,7 +73,7 @@ uv run hibana serve 27b --tp 2          # on two Sparks linked by their ConnectX
 ```
 
 - **Download:** 36 GB, the model (26 GB) and its 3-bit copy (10 GB)
-- **Input:** text
+- **Input:** text, and images with `HIBANA_VISION=1` ([images](docs/api.md#images))
 - **Draft:** the DFlash2 drafter ([incoai/Qwen3.8-27B-DFlash2](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2))
 - **Checkpoints:** [RadixArk/Qwen3.8-27B-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-27B-NVFP4),
   [3-bit copy](https://huggingface.co/yemara/Qwen3.8-27B-NVFP4-sharar-w3)
@@ -156,8 +156,8 @@ Not sure which to pick? Side by side:
 
 | Model | Size | Download | Sparks | Images | Command |
 |---|---|---|---|---|---|
-| Qwen3.8-Flash-Next | 125B MoE | 186 GB | 1 or 2 | | `hibana serve flashnext` |
-| Qwen3.8-27B | 27B dense | 36 GB | 1 or 2 | | `hibana serve 27b` |
+| Qwen3.8-Flash-Next | 125B MoE | 186 GB | 1 or 2 | with `HIBANA_VISION=1` | `hibana serve flashnext` |
+| Qwen3.8-27B | 27B dense | 36 GB | 1 or 2 | with `HIBANA_VISION=1` | `hibana serve 27b` |
 | Nemotron 3.5 Super | 120B MoE, 12B active | 124 GB | 1 | yes | `hibana serve nemotron` |
 | Nemotron 3.5 Bolt | 74B MoE, 9B active | 25 GB | 1 | yes | `hibana serve bolt` |
 | Inkling 2 Mini | 26B looped MoE, 3.4B active | 20 GB | 1 | | `hibana serve inkling` |

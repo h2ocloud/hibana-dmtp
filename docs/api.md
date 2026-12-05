@@ -116,11 +116,12 @@ engine.
 
 ## Images
 
-Nemotron Super and Bolt serve their checkpoints' vision encoder (`HIBANA_VISION`, on for both; `/get_server_info`
-reports `vision`). A chat message's content can then hold images: OpenAI `image_url` parts (or `input_image`) with a
-`data:` URL, and on Messages `image` blocks with a base64 source, in user turns and in `tool_result` content (an agent's
-screenshot is read, not replaced by a note). The server fetches nothing. Images decode as vLLM decodes them, pixel for
-pixel: Pillow's raster formats on vLLM's allowlist (PNG, JPEG, WebP, GIF's first frame, BMP, TIFF, AVIF and others; not
+Nemotron Super and Bolt serve their checkpoints' vision encoder (`HIBANA_VISION`, on for both), and the 27B and
+Flash-Next theirs with `HIBANA_VISION=1` (below); `/get_server_info` reports `vision`. A chat message's content can
+then hold images: OpenAI `image_url` parts (or `input_image`) with a `data:` URL, and on Messages `image` blocks with a
+base64 source, in user turns and in `tool_result` content (an agent's screenshot is read, not replaced by a note). The
+server fetches nothing. Images decode as vLLM decodes them, pixel for pixel: Pillow's raster formats on vLLM's
+allowlist (PNG, JPEG, WebP, GIF's first frame, BMP, TIFF, AVIF and others; not
 EPS or WMF), upright by their EXIF orientation, transparency composited over white. A 400 names the image that cannot be
 read: an `http(s)` URL, data that is not one of those formats or does not decode, more than 32 MiB encoded or 64
 megapixels, an image so narrow that its short side gets no patch (beyond about 13,000 : 1), or more than 100 images in a request. In a
