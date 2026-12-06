@@ -40,6 +40,17 @@ PREFIX = "model.language_model"
 EXPERTS_AHEAD = 2
 
 
+def vision_module(target: Target):
+    """The tower a Flash-Next-family target serves its images with: the Qwen3.8 tower, or Qwen4's own. Its checkpoint's
+    tower has the Qwen3.8 shape but not `qwen_vision`'s arithmetic in BF16 (model/qwen4/vision.py)."""
+    if target.vision_tower == "qwen4":
+        from hibana.model.qwen4 import vision
+        return vision
+    if target.vision_tower != "qwen_vision":
+        raise ValueError(f"unknown vision tower {target.vision_tower!r}")
+    return qwen_vision
+
+
 class DecoderLayer:
     def __init__(self, w, snap: Path, index: int, kind: str, device: torch.device, rope, ragged, target: Target, precision: str,
                  experts3=None):
@@ -112,9 +123,10 @@ class FlashNext:
         if expert_layers and expert_layers != set(range(target.num_layers)):
             raise ValueError(f"the W3 checkpoint carries routed experts for {len(expert_layers)} of {target.num_layers} layers")
         vision = current().vision
+        tower = vision_module(target)
         # the experts dominate, and each rank loads its half (the vision tower, replicated, whole)
         check_load_headroom((target.weight_load_peak_bytes - (_w3_expert_saving(target) if expert_layers else 0)) // tp.size
-                            + (qwen_vision.VISION_BYTES if vision else 0))
+                            + (tower.VISION_BYTES if vision else 0))
         self.device = torch.device(device)
         cfg = target.load_model_config(snap)
         types = target.layer_types_of(cfg)
@@ -157,7 +169,7 @@ class FlashNext:
         # Vocabulary-parallel: each rank scores its rows of the vocabulary and `logits` gathers them.
         self.lm_head = TrunkLinear.load(w, ["lm_head.weight"], self.device, self.precision,
                                         ColumnParallel((div_even(target.vocab_size, tp.size),)))
-        self.vision = qwen_vision.load(w, self.device, cfg, current().vision_max_pixels, log) if vision else None
+        self.vision = tower.load(w, self.device, cfg, current().vision_max_pixels, log) if vision else None
         w.close()
         torch.cuda.synchronize()
         # Bytes one decode token streams: the trunk, the head, one embedding row and its routed experts.

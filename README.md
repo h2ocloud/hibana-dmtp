@@ -145,7 +145,7 @@ uv run hibana serve qwen4               # http://127.0.0.1:30008
 ```
 
 - **Download:** 47 GB
-- **Input:** text
+- **Input:** text, and images with `HIBANA_VISION=1` ([images](docs/api.md#images))
 - **Draft:** [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) in `exact` and `fast`, its own MTP head in `throughput` (`HIBANA_PROPOSER=dflash2` or `mtp` for either everywhere)
 - **Checkpoint:** [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)
 - **More:** [Qwen4-35B-A3B](docs/qwen4.md)
@@ -161,7 +161,7 @@ Not sure which to pick? Side by side:
 | Nemotron 3.5 Super | 120B MoE, 12B active | 124 GB | 1 | yes | `hibana serve nemotron` |
 | Nemotron 3.5 Bolt | 74B MoE, 9B active | 25 GB | 1 | yes | `hibana serve bolt` |
 | Inkling 2 Mini | 26B looped MoE, 3.4B active | 20 GB | 1 | | `hibana serve inkling` |
-| Qwen4-35B-A3B | 35B MoE, 3B active | 47 GB | 1 | | `hibana serve qwen4` |
+| Qwen4-35B-A3B | 35B MoE, 3B active | 47 GB | 1 | with `HIBANA_VISION=1` | `hibana serve qwen4` |
 
 ## Requirements
 

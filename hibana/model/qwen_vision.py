@@ -168,7 +168,8 @@ def mrope_section(cfg: dict) -> tuple[int, int, int]:
     return section
 
 
-def load(w, device: torch.device, cfg: dict, max_pixels: int, log=print) -> QwenVision:
+def load(w, device: torch.device, cfg: dict, max_pixels: int, log=print,
+         tower: type[QwenVision] = QwenVision) -> QwenVision:
     """The tower and merger of a Qwen3.8 checkpoint, its config checked against this module's constants."""
     v = cfg.get("vision_config") or {}
     expected = {"depth": (v.get("depth"), LAYERS), "hidden_size": (v.get("hidden_size"), WIDTH),
@@ -183,7 +184,7 @@ def load(w, device: torch.device, cfg: dict, max_pixels: int, log=print) -> Qwen
     wrong = {k: got for k, (got, want) in expected.items() if got != want}
     if wrong:
         raise ValueError(f"unexpected vision config: {wrong}")
-    vision = QwenVision(w, device, max_pixels)
+    vision = tower(w, device, max_pixels)
     if vision.hidden != cfg["text_config"]["hidden_size"]:
         raise ValueError(f"the merger makes {vision.hidden}-wide embeddings for a {cfg['text_config']['hidden_size']}-wide model")
     if log:

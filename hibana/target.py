@@ -130,6 +130,10 @@ class Target:
     # pool of their own that keeps only the windows still needed (`KvPool`).
     window_layer_ids: tuple[int, ...] = ()
     sliding_window: int = 0
+    # The code the Flash-Next model serves the checkpoint's vision tower with (engine/contracts.VisionEncoder):
+    # "qwen_vision" (the Qwen3.8 tower, model/qwen_vision.py) or "qwen4" (the same tower in its reference's BF16
+    # arithmetic, model/qwen4/vision.py).
+    vision_tower: str = "qwen_vision"
 
     def __post_init__(self):
         if len(self.layer_types) != self.num_layers or any(t not in ("full_attention", "linear_attention", "moe") for t in self.layer_types):
@@ -462,7 +466,7 @@ def _qwen4() -> Target:
     from hibana.model.qwen4 import config as c
     # Flash-Next's architecture at a smaller size: the same blocks (Gated DeltaNet, sparse attention, hyper-connections,
     # PLE, MTP), so the Flash-Next model code serves it with this geometry.
-    return replace(FLASHNEXT, name="qwen4", cache_env="HIBANA_HF_CACHE",
+    return replace(FLASHNEXT, name="qwen4", cache_env="HIBANA_HF_CACHE", vision_tower="qwen4",
                    model_id=c.MODEL_ID, model_revision=c.MODEL_REVISION, model_cache_key=c.MODEL_CACHE_KEY,
                    architecture=c.MODEL_ARCHITECTURE, hidden_size=c.HIDDEN_SIZE, num_layers=c.NUM_LAYERS,
                    layer_types=c.LAYER_TYPES, num_attention_heads=c.NUM_ATTENTION_HEADS, num_kv_heads=c.NUM_KV_HEADS,
