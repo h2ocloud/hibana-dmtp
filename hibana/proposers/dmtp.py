@@ -100,21 +100,34 @@ class DmtpProposer:
         return self.model.project_features(features, self.model.target.mixer.mix(norm)[0])
 
     def _write(self, req, state, start: int, hidden: torch.Tensor) -> None:
-        """Context K/V of the committed rows start .. start + len(hidden) - 1: the ring keeps the last `window` of them,
-        the full layer's pool every one, at the page of its position."""
+        self._write_many([req], [state], [start], [hidden])
+
+    def _write_many(self, requests, states, starts, hiddens) -> None:
+        """Context K/V of each request's committed rows start .. start + len(hidden) - 1, all requests in one pass (the
+        projections and the scatter run once, not once a request): the ring keeps the last `window` of a chunk, the full
+        layer's pool every row, at the page of its position."""
         device = self.context.device
-        positions = torch.arange(start, start + len(hidden), device=device)
+        hidden = hiddens[0] if len(hiddens) == 1 else torch.cat(hiddens)
+        positions, ring, keep = [], [], []
+        for state, start, h in zip(states, starts, hiddens):
+            at = np.arange(start, start + len(h), dtype=np.int64)
+            positions.append(at)
+            ring.append(state.slot * self.pitch + at % self.window)
+            keep.append(at >= at[-1] + 1 - self.window)  # a longer chunk than the window overwrites its own start
+        host = torch.from_numpy(np.stack([np.concatenate(positions), np.concatenate(ring), np.concatenate(keep)]))
+        host = host.pin_memory() if device.type == "cuda" else host
+        positions, ring, keep = host.to(device, non_blocking=True).unbind(0)
+        keep = keep.bool()
+        pages = torch.cat([req.pages[start:start + len(h)].long().to(device) for req, start, h in zip(requests, starts, hiddens)])
         kv = self.model.context_kv(hidden, positions)
-        keep = positions >= positions[-1] + 1 - self.window  # a longer chunk than the window overwrites its own start
-        rows = state.slot * self.pitch + positions % self.window
-        pages = req.pages[start:start + len(hidden)].long().to(device)
         for layer, (k, v) in enumerate(kv):
             k, v = k.to(self.cache_dtype), v.to(self.cache_dtype)
             if layer in self.sliding:
-                self.caches[layer][0][rows[keep]], self.caches[layer][1][rows[keep]] = k[keep], v[keep]
+                self.caches[layer][0][ring[keep]], self.caches[layer][1][ring[keep]] = k[keep], v[keep]
             else:
                 self.caches[layer][0][pages], self.caches[layer][1][pages] = k, v
-        state.end = start + len(hidden)
+        for state, start, h in zip(states, starts, hiddens):
+            state.end = start + len(h)
 
     def ingest_prefill(self, req, ids, start, result):
         state = self._state(req)
@@ -142,10 +155,12 @@ class DmtpProposer:
                        or features.layers[lid].shape[1] < max(counts) for lid in self.model.features)):
             raise ValueError("accepted features do not cover the committed rows")
         self.mtp.accepted_batch(requests, emitted, features)
-        for row, (req, state, count, start) in enumerate(zip(requests, states, counts, starts)):
-            if state.valid:
-                self._write(req, state, start, self._project({lid: features.layers[lid][row, :count] for lid in self.model.features},
-                                                             features.norm[row, :count]))
+        live = [(row, req, state, count, start) for row, (req, state, count, start) in enumerate(zip(requests, states, counts, starts)) if state.valid]
+        if live:
+            taps = {lid: torch.cat([features.layers[lid][row, :count] for row, _, _, count, _ in live]) for lid in self.model.features}
+            hidden = self._project(taps, torch.cat([features.norm[row, :count] for row, _, _, count, _ in live]))
+            self._write_many([r for _, r, _, _, _ in live], [s for _, _, s, _, _ in live], [st for _, _, _, _, st in live],
+                             list(hidden.split([count for _, _, _, count, _ in live])))
 
     # ---- drafting ----------------------------------------------------------------------------------------------------
     def pad_rows(self, n: int) -> dict:

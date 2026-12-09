@@ -196,10 +196,11 @@ class RecordingDmtp(DmtpProposer):
         self.model.requests = requests
         return super().propose(requests, pages, inputs, **kw)
 
-    def _write(self, req, state, start, hidden):
+    def _write_many(self, requests, states, starts, hiddens):
         self.page_log = getattr(self, "page_log", {})
-        self.page_log[id(req)] = req.pages.clone()  # released before the drafter's release
-        return super()._write(req, state, start, hidden)
+        for req in requests:
+            self.page_log[id(req)] = req.pages.clone()  # released before the drafter's release
+        return super()._write_many(requests, states, starts, hiddens)
 
     def accepted_batch(self, requests, emitted, features):
         self.counts = getattr(self, "counts", [])
