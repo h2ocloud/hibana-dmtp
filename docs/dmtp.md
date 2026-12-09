@@ -45,6 +45,10 @@ drafter's features were not stored with the prefix): it decodes plainly, exactly
 1..7; depth 1 is the MTP head alone. The accepted rows' context K/V are written eagerly after each verification (no device
 feedback yet), and the sliding window needs at least seven rows (the block's own rows share FlashInfer's window).
 
+Memory: the full-context layer keeps K/V rows per target page, so the drafter's persistent footprint scales with the KV page
+pool (on a Spark with 262144-token context and 8 slots: 9.5-10 GiB for `mtp` head plus drafter, against 5.7 GiB for the MTP head
+alone and 2.3 GiB for DFlash2). There is no FP8 draft path: `HIBANA_DRAFT_PRECISION` is `bf16` (DFlash2's default is `fp8`).
+
 With CUDA graphs (`capture_graphs`, as for every proposer) a round is the MTP step's graph, one block graph per batch bucket
 (embedding, conditioner, five layers, selector; FlashInfer paged prefill over the caches) and the greedy walk; without them
 the reference attention runs over gathered rows, many times slower and meant for tests.
