@@ -60,7 +60,10 @@ def _cast(value: str, schema: dict | None):
             if t == "integer":
                 return int(v)
             if t == "number":
-                return float(v)
+                try:
+                    return int(v)  # written as an integer: stays one ("100", not "100.0"), as other servers send it
+                except ValueError:
+                    return float(v)
             if t == "boolean" and v.lower() in ("true", "false", "1", "0", "yes", "no"):
                 return v.lower() in ("true", "1", "yes")
             if t in ("object", "array"):

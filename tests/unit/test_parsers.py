@@ -45,6 +45,9 @@ def test_tool_call_parse_with_schema_casts():
     ({"anyOf": [{"type": "string"}, {"type": "array"}]}, '["a"]', '["a"]'),  # schema order: a string stays a string
     ({"type": "boolean"}, "maybe", "maybe"),
     ({"type": "string"}, "null", "null"),
+    ({"type": "number"}, "100", 100),  # an integer written as one keeps its form in the arguments JSON
+    ({"type": "number"}, "100.0", 100.0),
+    ({"type": "number"}, "32.15", 32.15),
 ])
 def test_tool_call_casts_optional_and_union_parameters(schema, text, want):
     """Optional[X] (anyOf / oneOf with null) and type lists cast to the first type the text reads as."""
@@ -52,6 +55,7 @@ def test_tool_call_casts_optional_and_union_parameters(schema, text, want):
     tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"p": schema}}}}]
     _, calls = parse_tool_calls(f"<tool_call>\n<function=f>\n<parameter=p>\n{text}\n</parameter>\n</function>\n</tool_call>", tools)
     assert json.loads(calls[0]["function"]["arguments"]) == {"p": want}
+    assert calls[0]["function"]["arguments"] == json.dumps({"p": want}, ensure_ascii=False)
 
 
 def test_no_tool_call_passthrough():
