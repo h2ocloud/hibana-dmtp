@@ -39,6 +39,8 @@ PLE_EMBED_DIM = 2048
 DRAFT_FEATURES = "attn_input"
 DRAFT_PINS = {
     "dflash2": ("RadixArk/Qwen4-35B-A3B-Dflash2", "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"),
+    # DMTP (arXiv 2611.37561): the block drafter that continues the MTP head's first token (proposers/dmtp.py)
+    "dmtp": ("Piggy12/Qwen4-35B-A3B-dmtp", "dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe"),
 }
 
 # Resident weights: NVFP4 experts ~18 GB, BF16 trunk ~4 GB, FP8 n-gram table, embeddings and head, plus one layer's

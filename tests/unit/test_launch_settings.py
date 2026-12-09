@@ -516,7 +516,7 @@ def test_hibana_snapshot_serves_a_local_checkpoint_directory(tmp_path, monkeypat
     engine_config.reset()
 
     class S:  # the settings pinned_snapshots reads
-        target, model_cache, hf_cache, parallel_draft, draft_dir, proposer = "qwen4", tmp_path, tmp_path, False, None, "mtp"
+        target, model_cache, hf_cache, parallel_draft, draft_checkpoint, draft_dir, proposer = "qwen4", tmp_path, tmp_path, False, False, None, "mtp"
     assert [repo for _, repo, _ in preflight.pinned_snapshots(S)] == ["RadixArk/Qwen4-35B-A3B-NVFP4"]
     monkeypatch.setenv("HIBANA_SNAPSHOT", str(snap))
     assert preflight.pinned_snapshots(S) == []

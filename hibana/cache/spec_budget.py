@@ -22,7 +22,7 @@ class SpecConfig:
             raise ValueError('unsupported proposer/depth')
         if self.state_strategy not in ('snapshots', 'reconstruct'):
             raise ValueError('unsupported verify state strategy')
-        if self.draft_dir is not None and self.name != 'dflash2':
+        if self.draft_dir is not None and self.name not in ('dflash2', 'dmtp'):
             raise ValueError('a draft directory applies to parallel drafts only')
         if self.draft_precision not in ('bf16', 'fp8') or (self.draft_precision == 'fp8' and self.name != 'dflash2'):
             raise ValueError('FP8 draft precision requires a parallel draft')
@@ -71,7 +71,7 @@ def budget(spec, batch, *, cache_slots=96, target=None):
     t = target or DEFAULT_TARGET
     fixed = verify_bytes(batch, spec.depth + 1, spec.state_strategy, t)
     page_bytes = 0
-    if spec.name == 'mtp':
+    if spec.name in ('mtp', 'dmtp'):
         weights, largest = tensor_bytes(t.snapshot_dir(), t.mtp_prefix)
         if t.family == 'flashnext':
             # The expert tensors (most of the bytes) are stored FP8 and loaded one expert at a time.
@@ -115,6 +115,18 @@ def budget(spec, batch, *, cache_slots=96, target=None):
         cfg = json.loads((t.snapshot_dir() / 'config.json').read_text())['mtp_config']
         fixed += 256 * 2**20 + cache_slots * cfg['hidden_size'] * 2
         page_bytes = cfg['num_hidden_layers'] * 2 * cfg['num_key_value_heads'] * cfg['head_dim'] * 2
+    if spec.name == 'dmtp':
+        # on top of the MTP head above: the block drafter's weights, a window ring per sliding layer for every active
+        # request, and the full-attention layer's K/V per target page (proposers/dmtp.py)
+        from hibana.proposers.factory import draft_snapshot
+        snapshot = draft_snapshot(spec.name, spec.draft_dir, t)
+        weights, largest = tensor_bytes(snapshot)
+        cfg = json.loads((snapshot / 'config.json').read_text())
+        layer_row = 2 * cfg['num_key_value_heads'] * cfg['head_dim'] * 2  # one layer's K and V of a token, BF16
+        full = len(cfg['dflash_config']['full_attention_layer_ids'])
+        fixed += (batch + 1) * cfg['dflash_config']['swa_window_size'] * (cfg['num_hidden_layers'] - full) * layer_row
+        fixed += weights + 2 * largest + 128 * 2**20
+        page_bytes += full * layer_row
     # the model's own per-slot state after each verified row (`StatePool.aux`)
     fixed += batch * (spec.depth + 1) * t.slot_state_bytes
     # CUDA graphs, workspaces and cached activation blocks are counted once, by `ledger.after_plan_bytes`.

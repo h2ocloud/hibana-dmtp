@@ -32,7 +32,7 @@ def needed(target, cfg, tp_size: int = 1) -> list:
         loaders.append(inkling._module)
     if target.name == "nemotron":
         loaders.append(nemotron_moe._module)
-        if not cfg.w3_decode or (spec and cfg.proposer == "mtp"):  # the FP8 trunk's decode rows, or the MTP layer's
+        if not cfg.w3_decode or (spec and cfg.proposer in ("mtp", "dmtp")):  # the FP8 trunk's decode rows, or the MTP layer's
             loaders.append(fp8_gemv_cuda._module)
     if target.name == "bolt" and cfg.bolt_experts == "fp8":
         loaders.append(iq2_moe._module)
@@ -42,7 +42,7 @@ def needed(target, cfg, tp_size: int = 1) -> list:
             loaders.append(fp8_gemv_cuda._module)
         if tp_size == 1 or cfg.ple_resident == "0":  # two Sparks hold the PLE table in device memory
             loaders.append(ple._native)
-    if cfg.w3_decode or (spec and cfg.proposer == "mtp" and cfg.draft_head != "fp8"):  # 3-bit decode, or an MTP 2/3-bit draft head
+    if cfg.w3_decode or (spec and cfg.proposer in ("mtp", "dmtp") and cfg.draft_head != "fp8"):  # 3-bit decode, or an MTP 2/3-bit draft head
         loaders.append(w3._module)
     if target.family == "qwen38" and cfg.ssm_state == "fp32" and spec:
         loaders.append(gdn_verify.module)

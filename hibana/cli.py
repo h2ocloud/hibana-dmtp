@@ -37,7 +37,7 @@ def add_engine_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--target", default=None, help="pinned serving target (default: HIBANA_TARGET, else qwen38)")
     p.add_argument("--host", default=None, help="default: 127.0.0.1")
     p.add_argument("--port", type=int, default=None, help="default: the target's, as `hibana serve` (27B 30001, Flash-Next 30004, Nemotron 30005, Bolt 30006, Inkling 30007)")
-    p.add_argument("--proposer", choices=("mtp", "dflash2", "dspark"), default=None, help="default: the target's (27B, Bolt and Inkling dflash2; Flash-Next and Super mtp)")
+    p.add_argument("--proposer", choices=("mtp", "dflash2", "dspark", "dmtp"), default=None, help="default: the target's (27B, Bolt and Inkling dflash2; Flash-Next and Super mtp); dmtp: Qwen4's MTP head plus a block drafter")
     p.add_argument("--verify-state", choices=("snapshots", "reconstruct"), default=None, help="default: the target's (Inkling snapshots, else reconstruct)")
     p.add_argument("--draft-precision", choices=("bf16", "fp8"), default=None, help="parallel draft matrix precision (default: the target's)")
     p.add_argument("--spec", type=int, default=None, help="draft tokens per round (0 = off; default: HIBANA_SPEC, else the proposer's validated depth)")
@@ -110,7 +110,7 @@ def run_engine(args, parser) -> int:
         parser.error('--draft-precision fp8 requires an enabled parallel draft')
     traces = args.traces or cfg.traces
     draft_dir = args.draft or cfg.draft_dir
-    if draft_dir and (not args.spec or args.proposer != 'dflash2'):
+    if draft_dir and (not args.spec or args.proposer not in ('dflash2', 'dmtp')):
         parser.error('--draft requires an enabled parallel draft')
     max_mib = args.traces_max_mib if args.traces_max_mib is not None else cfg.traces_max_mib
     if max_mib < 1:
@@ -144,8 +144,8 @@ def run_engine(args, parser) -> int:
             parser.error("tensor parallel serves the 27B and Flash-Next")
         if family == "qwen38" and args.spec and args.proposer == "mtp":
             parser.error("the 27B serves tensor-parallel with DFlash2, not MTP")
-        if family == "flashnext" and args.spec and args.proposer == "dflash2":
-            parser.error("Flash-Next serves DFlash2 on one Spark: serve MTP tensor-parallel")
+        if family == "flashnext" and args.spec and args.proposer in ("dflash2", "dmtp"):
+            parser.error("Flash-Next serves DFlash2 and DMTP on one Spark: serve MTP tensor-parallel")
     # One configuration for the process: the environment with the command line applied.
     engine_config.install(cfg.replace(spec=str(args.spec), proposer=args.proposer, traces=traces, traces_max_mib=max_mib, draft_dir=draft_dir,
                                       target=target, max_context=max_context, accept_default=f"{accept_default[0]}:{accept_default[1]}",
@@ -188,7 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-batch", type=int, default=None, help="most requests decoded together, 1-128 (default: the profile's)")
     p.add_argument("--traces", action="store_true", help="record each request's token IDs and speculative rounds (HIBANA_TRACES, else $HIBANA_RESULTS/traces)")
     p.add_argument("--draft", default=None, help="serve this DFlash2/LiLiCorr checkpoint directory instead of the publisher's draft")
-    p.add_argument("--proposer", choices=("mtp", "dflash2", "dspark"), default=None, help=argparse.SUPPRESS)
+    p.add_argument("--proposer", choices=("mtp", "dflash2", "dspark", "dmtp"), default=None, help=argparse.SUPPRESS)
     p.add_argument("--spec", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--draft-precision", choices=("bf16", "fp8"), default=None, help=argparse.SUPPRESS)
     p.add_argument("--spec-depths", default=None, help=argparse.SUPPRESS)

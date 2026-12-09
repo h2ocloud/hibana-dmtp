@@ -245,6 +245,11 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
                 p["HIBANA_ACCEPT_DEFAULT"] = "2:1.0"
                 if profile == "fast":
                     p.update(HIBANA_SPEC="9", HIBANA_SPEC_DEPTHS="2:7,4:7")
+        elif proposer == "dmtp":
+            # DMTP (docs/dmtp.md): T1 from the MTP head, six more from the block drafter; its verify block is eight rows
+            p["HIBANA_SPEC"] = "7"
+            if profile == "fast":
+                p["HIBANA_SPEC_DEPTHS"] = "2:7,4:7"
         elif profile == "fast":  # adaptive depth: h2h greedy median 92.2 -> 101.3 tok/s, 4 streams within noise
             # two Sparks: 0.14 drafted chat and prose too deep (-12%, -7% against depth 4); 0.2 keeps them within noise.
             # One Spark, two to four requests: caps 7 and 6, which a batch reaches when one request accepts well (fixed
@@ -292,8 +297,8 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
         # 2.0 sent GSM8K answers (thinking) into a loop to the token cap and lowered MMLU-Pro; verified exactly,
         # sharing keeps both at exact's level with exact's answer lengths (docs/qwen4.md#profiles)
         p["HIBANA_ACCEPT_DEFAULT"] = "off"
-        if proposer == "dflash2" and profile != "exact":
-            # DFlash2 verifies a block of 8-10 rows: Flash-Next's 12 experts a request left a token under 2 of its 8 and
+        if proposer in ("dflash2", "dmtp") and profile != "exact":
+            # DFlash2 (and DMTP, eight rows) verifies a block of 8-10 rows: Flash-Next's 12 experts a request left a token under 2 of its 8 and
             # a JSON-schema reply ran into digits to its token cap; 24 a request (each token its top 4, 64 in all)
             # closed it as exact does, faster than no sharing and than MTP at one and four requests
             # (docs/qwen4.md#drafters)
@@ -450,6 +455,11 @@ class Settings:
     @property
     def parallel_draft(self) -> bool:
         return self.proposer == "dflash2" and self.spec > 0
+
+    @property
+    def draft_checkpoint(self) -> bool:
+        """A drafter with its own checkpoint (DFlash2, DMTP's block drafter): pinned, or HIBANA_DRAFT."""
+        return self.proposer in ("dflash2", "dmtp") and self.spec > 0
 
     @property
     def w3_root(self) -> Path:
@@ -635,7 +645,9 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
         _check(values.get("HIBANA_INKLING_TRUNK", "bf16") in ("bf16", "nf12", "fp8", "w3"), "HIBANA_INKLING_TRUNK must be bf16, nf12, fp8 or w3")
         _check(values.get("HIBANA_INKLING_TRUNK") != "w3" or values.get("HIBANA_W3_DECODE") == "1",
                "HIBANA_INKLING_TRUNK=w3 reads the 3-bit checkpoint's attention copies: set HIBANA_W3_DECODE=1")
-    _check(proposer in ("mtp", "dflash2", "dspark"), f"HIBANA_PROPOSER must be mtp, dflash2 or dspark (got {proposer!r})")
+    _check(proposer in ("mtp", "dflash2", "dspark", "dmtp"), f"HIBANA_PROPOSER must be mtp, dflash2, dspark or dmtp (got {proposer!r})")
+    _check(proposer != "dmtp" or (name == "qwen4" and tp == 1 and 0 <= spec <= 7),
+           "HIBANA_PROPOSER=dmtp serves Qwen4 on one Spark with HIBANA_SPEC 1..7 (T1 and the six rows of its eight-row block)")
     _check(proposer != "dspark" or name == "inkling", "HIBANA_PROPOSER=dspark is Inkling's bundled drafter")
     _check(proposer != "mtp" or name != "inkling", "Inkling has no MTP head: HIBANA_PROPOSER=dspark or dflash2")
     _check(precision != "fp8" or (spec and proposer == "dflash2"), "FP8 draft precision requires enabled DFlash2 speculation")
@@ -666,7 +678,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
         draft_dir = path(draft_value).resolve()
         _check((draft_dir / "config.json").is_file() and (draft_dir / "model.safetensors").is_file(),
                f"HIBANA_DRAFT={draft_dir} needs config.json and model.safetensors")
-        _check(proposer == "dflash2" and spec > 0, "a draft checkpoint requires enabled DFlash2 speculation")
+        _check(proposer in ("dflash2", "dmtp") and spec > 0, "a draft checkpoint requires enabled DFlash2 or DMTP speculation")
 
     trace_value = values.get("HIBANA_TRACES", "")
     trace_dir = None

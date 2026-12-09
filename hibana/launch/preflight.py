@@ -94,7 +94,7 @@ def pinned_snapshots(s: Settings) -> list[tuple[Path, str, str]]:
     c = model_config(s.target)
     # HIBANA_SNAPSHOT serves a local checkpoint directory (target.local_snapshot): nothing of the target's to fetch
     out = [] if os.environ.get("HIBANA_SNAPSHOT") else [(s.model_cache, c.MODEL_ID, c.MODEL_REVISION)]
-    if s.parallel_draft and s.draft_dir is None:
+    if s.draft_checkpoint and s.draft_dir is None:
         out.append((s.hf_cache, *c.DRAFT_PINS[s.proposer]))  # the target's own drafter
     return out
 
@@ -163,7 +163,7 @@ def summary(s: Settings, host: dict[str, str], w3: Path | None, tp: int = 1) -> 
         draft = "the checkpoint's bundled DSpark"
     elif s.draft_dir:
         draft = f"checkpoint {s.draft_dir}"
-    elif s.parallel_draft:
+    elif s.draft_checkpoint:
         _, repo, revision = pinned_snapshots(s)[-1]
         draft = f"pinned {repo}@{revision[:7]}"
     else:

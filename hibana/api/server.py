@@ -842,6 +842,13 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
     spec_config = SpecConfig(proposer, spec, state_strategy, draft_precision, draft_dir) if spec else None
     if spec_config is not None:
         from hibana.proposers.factory import draft_snapshot
+        if proposer == 'dmtp':  # fail before loading the target
+            draft = json.loads((draft_snapshot(proposer, draft_dir, served) / 'config.json').read_text())
+            taps = draft['dflash_config']['target_layer_ids']
+            if (served.name != 'qwen4' or draft['hidden_size'] != served.hidden_size or taps[-1] != served.num_layers - 1
+                    or any(t >= served.num_layers - 1 for t in taps[:-1])):
+                raise ValueError(f"the DMTP draft (hidden {draft['hidden_size']}, taps {taps}) "
+                                 f"was not trained on {served.name} (hidden {served.hidden_size}, {served.num_layers} layers)")
         if proposer == 'dflash2':  # fail before loading the target
             draft = json.loads((draft_snapshot(proposer, draft_dir, served) / 'config.json').read_text())
             taps = draft['dflash_config']['target_layer_ids']
