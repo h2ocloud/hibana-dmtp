@@ -58,9 +58,22 @@ def proposer():
     return p
 
 
-def make_requests(proposer, lengths, seed=1):
-    """Requests whose context K/V are random bf16 rows (every layer), at the ring rows and the target page ids."""
+HOT = 10
+
+
+def direction(head_dim):
+    g = torch.Generator(device=CUDA).manual_seed(77)
+    u = torch.randn(head_dim, generator=g, device=CUDA)
+    return u / u.norm()
+
+
+def make_requests(proposer, lengths, seed=1, hot=False):
+    """Requests whose context K/V are random bf16 rows (every layer), at the ring rows and the target page ids. With `hot`,
+    the ten oldest rows the window can still hold (positions n-2048 .. n-2039; 0..9 in a shorter context) get keys along
+    `direction` with a large norm and distinct values, so a query along it attends to them and nothing else: which of them
+    a query row sees (the window's exact edge) then decides its output."""
     g = torch.Generator(device=CUDA).manual_seed(seed)
+    u = direction(proposer.model.head_dim)
     requests, states = [], []
     for n in lengths:
         pages = (torch.randperm(MAX_CONTEXT, generator=g, device=CUDA)[:n] + 1).to(torch.int32)
@@ -73,6 +86,10 @@ def make_requests(proposer, lengths, seed=1):
         for layer, (keys, values) in proposer.caches.items():
             k = torch.randn(n, proposer.model.kv_heads, proposer.model.head_dim, generator=g, device=CUDA).bfloat16()
             v = torch.randn(n, proposer.model.kv_heads, proposer.model.head_dim, generator=g, device=CUDA).bfloat16()
+            if hot:
+                idx = (max(0, n - proposer.window) + torch.arange(HOT, device=CUDA)).clamp(max=n - 1)
+                k[idx] = (u * 40).bfloat16()
+                v[idx] = (torch.randn(HOT, proposer.model.kv_heads, proposer.model.head_dim, generator=g, device=CUDA) * 3).bfloat16()
             if layer in proposer.sliding:
                 keys[ring[keep]], values[ring[keep]] = k[keep], v[keep]
             else:
@@ -88,10 +105,12 @@ def release(proposer, requests):
         proposer.free_slots.append(req.proposer_state.slot)
 
 
-@pytest.mark.parametrize("lengths", [[1, 100, 2047, 2048], [2049, 3000, 5000, 8000]])
-def test_flashinfer_attention_matches_the_reference_around_the_window(proposer, lengths):
+LENGTHS = [[1, 100, 2047, 2048], [2049, 3000, 5000, 8000]]
+
+
+def check_attention(proposer, lengths, hot):
     model, dc = proposer.model, proposer.model.dc
-    requests, states = make_requests(proposer, lengths)
+    requests, states = make_requests(proposer, lengths, hot=hot)
     graphs = DmtpGraphs(proposer, sizes=(len(lengths),))
     b = len(lengths)
     st = graphs._static(b)
@@ -102,10 +121,13 @@ def test_flashinfer_attention_matches_the_reference_around_the_window(proposer, 
     g = torch.Generator(device=CUDA).manual_seed(5)
     positions = torch.tensor(lengths, device=CUDA)[:, None] + torch.arange(dd.BLOCK, device=CUDA)
     ctx = proposer._context(requests, states, positions)  # gathered before the block's rows are written
+    u = direction(model.head_dim)
     for layer in (0, 3, 4):  # sliding, sliding, full
         q = torch.randn(b * 8, dc.heads, model.head_dim, generator=g, device=CUDA).bfloat16()
         k = torch.randn(b * 8, model.kv_heads, model.head_dim, generator=g, device=CUDA).bfloat16()
         v = torch.randn(b * 8, model.kv_heads, model.head_dim, generator=g, device=CUDA).bfloat16()
+        if hot:
+            q = (u * 40).bfloat16().expand(b * 8, dc.heads, model.head_dim).contiguous()
         got = graphs.attend(st, layer, q, k, v).float()
         for r in range(b):
             rows_r = slice(r * 8, (r + 1) * 8)
@@ -114,6 +136,19 @@ def test_flashinfer_attention_matches_the_reference_around_the_window(proposer, 
             torch.testing.assert_close(got[r].reshape(8, dc.heads, model.head_dim), want.float(), rtol=3e-2, atol=3e-2,
                                        msg=lambda m: f"layer {layer} request {r} (context {lengths[r]}): {m}")
     release(proposer, requests)
+
+
+@pytest.mark.parametrize("lengths", LENGTHS)
+def test_flashinfer_attention_matches_the_reference_around_the_window(proposer, lengths):
+    check_attention(proposer, lengths, hot=False)
+
+
+@pytest.mark.parametrize("lengths", LENGTHS)
+def test_the_windows_exact_edge_decides_flashinfers_output_as_in_the_reference(proposer, lengths):
+    """Random keys barely move an output when a few of 2048 drop out (a window one row too small passes the test above);
+    here the oldest rows the window can hold are the only ones a query attends to, so each of the eight block rows
+    must see exactly the ones within 2048 positions of it."""
+    check_attention(proposer, lengths, hot=True)
 
 
 def test_a_captured_block_graph_replays_what_the_same_kernels_compute_uncaptured(proposer):
@@ -140,3 +175,18 @@ def test_a_captured_block_graph_replays_what_the_same_kernels_compute_uncaptured
     assert (again[0] == replayed[0]).all()
     torch.testing.assert_close(again[1], replayed[1], rtol=0, atol=0)
     release(proposer, requests)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("ties", [False, True])
+def test_the_device_lattice_walk_is_the_reference_walk(dtype, ties):
+    """The proposer walks the selector's lattice with the shared CUDA kernel; the CPU tests walk it with `greedy_walk`."""
+    from hibana.kernels.draft_selection import greedy_lattice
+    g = torch.Generator(device=CUDA).manual_seed(4)
+    b, steps, k = 16, dd.TAIL, 16
+    candidates = torch.randint(0, 248000, (b, steps, k), generator=g, device=CUDA)
+    scores = torch.randn(b, steps, k, k, generator=g, device=CUDA)
+    if ties:
+        scores = (scores * 2).round() / 2  # many equal maxima: both take the first
+    scores = scores.to(dtype)
+    assert (greedy_lattice(candidates, scores) == dd.greedy_walk(candidates, scores.float())).all()
