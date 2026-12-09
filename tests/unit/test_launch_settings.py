@@ -493,3 +493,26 @@ def test_qwen4_serves_flashnext_profiles_with_its_nvfp4_experts(env):
     assert (t.get("HIBANA_MAX_BATCH"), t.get("HIBANA_SPEC_DEPTHS")) == ("128", "16:2,32:2,64:2,128:2")
     with pytest.raises(ValueError, match="two Sparks|tensor parallel"):  # one Spark only
         resolve(env, "qwen4", tp=2)
+
+def test_hibana_snapshot_serves_a_local_checkpoint_directory(tmp_path, monkeypatch):
+    """HIBANA_SNAPSHOT: the target's checkpoint is that directory (nothing pinned of the target's to fetch); a
+    directory without config.json and the index is refused."""
+    from hibana.launch import preflight
+    from hibana.target import QWEN4
+    snap = tmp_path / "local"
+    snap.mkdir()
+    monkeypatch.setenv("HIBANA_SNAPSHOT", str(snap))
+    with pytest.raises(FileNotFoundError, match="HIBANA_SNAPSHOT"):
+        QWEN4.snapshot_dir(tmp_path / "cache")
+    (snap / "config.json").write_text("{}")
+    (snap / "model.safetensors.index.json").write_text("{}")
+    assert QWEN4.snapshot_dir(tmp_path / "cache") == snap
+    monkeypatch.delenv("HIBANA_SNAPSHOT")
+    with pytest.raises(FileNotFoundError, match="pinned snapshot"):
+        QWEN4.snapshot_dir(tmp_path / "cache")
+
+    class S:  # the settings pinned_snapshots reads
+        target, model_cache, hf_cache, parallel_draft, draft_dir, proposer = "qwen4", tmp_path, tmp_path, False, None, "mtp"
+    assert [repo for _, repo, _ in preflight.pinned_snapshots(S)] == ["RadixArk/Qwen4-35B-A3B-NVFP4"]
+    monkeypatch.setenv("HIBANA_SNAPSHOT", str(snap))
+    assert preflight.pinned_snapshots(S) == []

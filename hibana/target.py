@@ -21,6 +21,17 @@ from hibana.engine.profile import DEFAULT_PROFILE, ServingProfile
 from hibana.hardware.gb10 import COMPUTE_CAPABILITY, GPU_NAME, MIN_DRIVER_MAJOR, MIN_TOTAL_MEMORY_KIB
 
 
+def local_snapshot() -> Path | None:
+    """HIBANA_SNAPSHOT: a local checkpoint directory served instead of the pinned snapshot (None when unset)."""
+    value = os.environ.get("HIBANA_SNAPSHOT")
+    if not value:
+        return None
+    snap = Path(value).expanduser()
+    if not ((snap / "config.json").is_file() and (snap / "model.safetensors.index.json").is_file()):
+        raise FileNotFoundError(f"HIBANA_SNAPSHOT={value}: needs config.json and model.safetensors.index.json")
+    return snap
+
+
 @dataclass(frozen=True)
 class Target:
     name: str
@@ -231,7 +242,12 @@ class Target:
         return ChatTemplate(snap / self.tokenizer_dir, self.template_defaults, self.chat_format, self.template_efforts)
 
     def snapshot_dir(self, cache_dir: str | os.PathLike | None = None) -> Path:
-        """Return the pinned snapshot directory or raise if it is incomplete."""
+        """Return the pinned snapshot directory or raise if it is incomplete. HIBANA_SNAPSHOT names a local checkpoint
+        directory in the pinned one's layout instead (a model converted to it, such as tools/qwen4_from_gguf.py's);
+        `load_model_config` still checks its architecture and geometry against the target."""
+        local = local_snapshot()
+        if local is not None:
+            return local
         root = self.cache_root(cache_dir)
         for base in (root, root / "hub"):
             snap = base / self.model_cache_key / "snapshots" / self.model_revision

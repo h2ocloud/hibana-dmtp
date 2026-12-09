@@ -311,3 +311,18 @@ def test_a_template_with_its_own_effort_levels_reads_the_template_kwargs_effort_
     assert kwargs(reasoning_effort="high", enable_thinking=False) == ({}, False)
     # the other templates keep chat_template_kwargs' reasoning_effort as sent
     assert _template_kwargs({"chat_template_kwargs": {"reasoning_effort": "off"}}) == ({"reasoning_effort": "off"}, True)
+
+
+def test_llama_cpp_style_thinking_switches_are_read():
+    """A top-level `enable_thinking` (a gateway's extra_body) and a client effort of "off" both turn thinking off."""
+    from hibana.api.validation import _template_kwargs
+    from hibana.target import QWEN4
+    efforts = dict(QWEN4.template_efforts)
+    for e in (efforts, None):
+        assert _template_kwargs({"enable_thinking": False}, efforts=e) == ({}, False)
+        assert _template_kwargs({"reasoning_effort": "off"}, efforts=e) == ({}, False)
+        assert _template_kwargs({"reasoning_effort": "OFF"}, efforts=e) == ({}, False)
+        assert _template_kwargs({"enable_thinking": True, "reasoning_effort": "off"}, efforts=e)[1] is True
+    # chat_template_kwargs' switch still decides over the top-level one; a non-boolean top-level value is ignored
+    assert _template_kwargs({"enable_thinking": False, "chat_template_kwargs": {"enable_thinking": True}}, efforts=efforts)[1] is True
+    assert _template_kwargs({"enable_thinking": "no"}, efforts=efforts)[1] is True

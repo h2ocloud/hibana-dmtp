@@ -92,7 +92,8 @@ def download(cache: Path, repo: str, revision: str, log=print) -> None:
 def pinned_snapshots(s: Settings) -> list[tuple[Path, str, str]]:
     """(cache, repo, revision) of the target's checkpoint and, for a parallel draft served from the pinned snapshot, its draft."""
     c = model_config(s.target)
-    out = [(s.model_cache, c.MODEL_ID, c.MODEL_REVISION)]
+    # HIBANA_SNAPSHOT serves a local checkpoint directory (target.local_snapshot): nothing of the target's to fetch
+    out = [] if os.environ.get("HIBANA_SNAPSHOT") else [(s.model_cache, c.MODEL_ID, c.MODEL_REVISION)]
     if s.parallel_draft and s.draft_dir is None:
         out.append((s.hf_cache, *c.DRAFT_PINS[s.proposer]))  # the target's own drafter
     return out

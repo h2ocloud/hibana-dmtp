@@ -109,7 +109,8 @@ def _template_kwargs(body: dict, default_effort: str = "", thinking: bool | None
                      efforts: dict[str, str] | None = None) -> tuple[dict, bool]:
     """chat_template_kwargs without enable_thinking, and the thinking switch.
 
-    An explicit switch decides first: `thinking` (the Messages API's), else `chat_template_kwargs.enable_thinking`.
+    An explicit switch decides first: `thinking` (the Messages API's), else `chat_template_kwargs.enable_thinking`,
+    else a top-level `enable_thinking` boolean. A client effort of "off" is read as "none".
     Otherwise the client's effort level (OpenAI `reasoning_effort`, Anthropic `output_config.effort`), else the
     server's `default_effort` (HIBANA_REASONING_EFFORT), does: "none" is thinking off, any other level thinking on at
     that level; neither (or an unknown level) is thinking on at the template's default. The level reaches the
@@ -121,8 +122,12 @@ def _template_kwargs(body: dict, default_effort: str = "", thinking: bool | None
     kwargs = dict(body.get("chat_template_kwargs") or {})
     config = body.get("output_config")
     effort = body.get("reasoning_effort") or (config.get("effort") if isinstance(config, dict) else None)
+    if isinstance(effort, str) and effort.lower() == "off":
+        effort = "none"  # llama.cpp-style clients spell thinking off "off"
     effort = effort.lower() if isinstance(effort, str) and effort.lower() in REASONING_EFFORTS else default_effort
     switch = kwargs.pop("enable_thinking", None)
+    if switch is None and isinstance(body.get("enable_thinking"), bool):
+        switch = body["enable_thinking"]  # top level, as gateways forward an `extra_body` switch
     own = kwargs.get("reasoning_effort")
     if efforts and isinstance(own, str):
         if own.lower() in ("off", "none"):

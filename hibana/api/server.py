@@ -14,6 +14,7 @@ import bisect
 import contextlib
 import dataclasses
 import json
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -854,7 +855,8 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
     from hibana.engine.scheduler import SchedulerConfig
     snap = served.snapshot_dir()
     tok, tmpl = served.tokenizer(snap), served.chat_template(snap)
-    log(f"loading {served.name}: {served.model_id}@{served.model_revision[:8]}")
+    log(f"loading {served.name}: " + (f"local checkpoint {snap} (HIBANA_SNAPSHOT)" if os.environ.get("HIBANA_SNAPSHOT")
+                                       else f"{served.model_id}@{served.model_revision[:8]}"))
     model = targets.load_model(served, snap, log=log)
     from hibana.engine.config import current
     pool_tokens = current().kv_pool_tokens  # HIBANA_KV_POOL_TOKENS: a fixed pool, else planned
@@ -890,7 +892,7 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
     describe = {
         "engine": "hibana",
         "target": served.name,
-        "model_path": served.model_id,
+        "model_path": str(snap) if os.environ.get("HIBANA_SNAPSHOT") else served.model_id,  # a local checkpoint (HIBANA_SNAPSHOT)
         "revision": served.model_revision,
         "w3_target_identity": getattr(model, "w3_identity", None),
         "w3_warning": current().w3_warning,
