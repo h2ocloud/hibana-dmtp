@@ -88,6 +88,7 @@ class EngineConfig:
     profile: str = "fast"                     # HIBANA_PROFILE: exact / fast / throughput (resolved by the launcher, reported here)
     target: str | None = None                 # HIBANA_TARGET: qwen38 (default) or flashnext
     model_alias: str = ""                     # HIBANA_MODEL_ALIAS: the served model name (the id in /v1/models and in responses); root stays the checkpoint id
+    snapshot: str = ""                        # HIBANA_SNAPSHOT: a local checkpoint directory served instead of the pinned snapshot (target.local_snapshot)
     hf_cache: str | None = None               # HIBANA_HF_CACHE, else HF_HOME: the 27B's model cache
     flashnext_cache: str | None = None        # HIBANA_FLASHNEXT_CACHE: Flash-Next's model cache
     results: str | None = None                # HIBANA_RESULTS: the launcher's results; startup values are kept in <it>/startup (engine/startup_cache.py; unset: none)
@@ -198,6 +199,7 @@ class EngineConfig:
             profile=_str(e, "HIBANA_PROFILE", "fast"),
             target=_str(e, "HIBANA_TARGET"),
             model_alias=_str(e, "HIBANA_MODEL_ALIAS", ""),
+            snapshot=_str(e, "HIBANA_SNAPSHOT", ""),
             hf_cache=_str(e, "HIBANA_HF_CACHE") or _str(e, "HF_HOME"),
             flashnext_cache=_str(e, "HIBANA_FLASHNEXT_CACHE"),
             results=_str(e, "HIBANA_RESULTS"),

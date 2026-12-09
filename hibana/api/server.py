@@ -14,7 +14,6 @@ import bisect
 import contextlib
 import dataclasses
 import json
-import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -853,9 +852,11 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
 
     from hibana.engine.executor import Executor
     from hibana.engine.scheduler import SchedulerConfig
+    from hibana.engine.config import current
+    local = bool(current().snapshot)  # HIBANA_SNAPSHOT: a local checkpoint in the pinned one's layout
     snap = served.snapshot_dir()
     tok, tmpl = served.tokenizer(snap), served.chat_template(snap)
-    log(f"loading {served.name}: " + (f"local checkpoint {snap} (HIBANA_SNAPSHOT)" if os.environ.get("HIBANA_SNAPSHOT")
+    log(f"loading {served.name}: " + (f"local checkpoint {snap} (HIBANA_SNAPSHOT)" if local
                                        else f"{served.model_id}@{served.model_revision[:8]}"))
     model = targets.load_model(served, snap, log=log)
     from hibana.engine.config import current
@@ -892,7 +893,7 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
     describe = {
         "engine": "hibana",
         "target": served.name,
-        "model_path": str(snap) if os.environ.get("HIBANA_SNAPSHOT") else served.model_id,  # a local checkpoint (HIBANA_SNAPSHOT)
+        "model_path": snap.name if local else served.model_id,  # a local checkpoint: its directory's name
         "revision": served.model_revision,
         "w3_target_identity": getattr(model, "w3_identity", None),
         "w3_warning": current().w3_warning,

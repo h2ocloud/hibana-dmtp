@@ -497,19 +497,23 @@ def test_qwen4_serves_flashnext_profiles_with_its_nvfp4_experts(env):
 def test_hibana_snapshot_serves_a_local_checkpoint_directory(tmp_path, monkeypatch):
     """HIBANA_SNAPSHOT: the target's checkpoint is that directory (nothing pinned of the target's to fetch); a
     directory without config.json and the index is refused."""
+    from hibana.engine import config as engine_config
     from hibana.launch import preflight
     from hibana.target import QWEN4
     snap = tmp_path / "local"
     snap.mkdir()
     monkeypatch.setenv("HIBANA_SNAPSHOT", str(snap))
+    engine_config.reset()
     with pytest.raises(FileNotFoundError, match="HIBANA_SNAPSHOT"):
         QWEN4.snapshot_dir(tmp_path / "cache")
     (snap / "config.json").write_text("{}")
     (snap / "model.safetensors.index.json").write_text("{}")
     assert QWEN4.snapshot_dir(tmp_path / "cache") == snap
     monkeypatch.delenv("HIBANA_SNAPSHOT")
+    engine_config.reset()
     with pytest.raises(FileNotFoundError, match="pinned snapshot"):
         QWEN4.snapshot_dir(tmp_path / "cache")
+    engine_config.reset()
 
     class S:  # the settings pinned_snapshots reads
         target, model_cache, hf_cache, parallel_draft, draft_dir, proposer = "qwen4", tmp_path, tmp_path, False, None, "mtp"

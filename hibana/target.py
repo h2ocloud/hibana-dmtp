@@ -23,7 +23,8 @@ from hibana.hardware.gb10 import COMPUTE_CAPABILITY, GPU_NAME, MIN_DRIVER_MAJOR,
 
 def local_snapshot() -> Path | None:
     """HIBANA_SNAPSHOT: a local checkpoint directory served instead of the pinned snapshot (None when unset)."""
-    value = os.environ.get("HIBANA_SNAPSHOT")
+    from hibana.engine.config import current
+    value = current().snapshot
     if not value:
         return None
     snap = Path(value).expanduser()
