@@ -220,6 +220,20 @@ class MtpProposer:
             return Proposal(torch.stack(drafts, dim=1), torch.stack(laws, dim=1), torch.stack(supports, dim=1), confidence=confidence, columns=columns)
         return Proposal(torch.stack(drafts, dim=1), confidence=confidence, columns=columns)
 
+    def first_step(self, requests, pages, inputs):
+        """One eager head step from each request's pending input: (the head's output [b, W], its token [b]). The first
+        step of `propose`, without the later ones: DMTP builds its block on it (`proposers/dmtp.py`)."""
+        hids, kv = [], []
+        for i, req in enumerate(requests):
+            state = self._state(req)
+            pos = req.context_len - 1
+            if state.draft_pos != pos or state.pending_token != req.output_ids[-1]:
+                raise ValueError("draft pending input does not match committed prefix")
+            hids.append(state.pending_hidden)
+            kv.append(torch.cat([req.pages[1:pos], pages[i, :1]]))
+        hidden = self.head.forward(inputs.tokens, torch.cat(hids), inputs.positions, pages[:, 0], [1] * len(kv), kv)
+        return hidden, draft_argmax(self.head, hidden)
+
     def _draw(self, cand, requests, j, laws, supports):
         """Step j's sampled draft from its candidates, its law and support appended for the verifier."""
         ids, values = cand

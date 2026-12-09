@@ -276,3 +276,16 @@ class DmtpDraftModel:
         bk = w["candidate_selector.successor_codebook"][candidates]
         scores = (a * gate[:, :, None]) @ bk.transpose(-1, -2) + values[:, :, None]
         return candidates, scores
+
+
+def greedy_walk(candidates: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+    """The lattice's greedy path: slot 0 takes its best candidate, slot j the best one after slot j-1's choice.
+    candidates [B, S, k], scores [B, S, k, k] (predecessor, candidate) -> tokens [B, S]. The CUDA kernel is
+    `kernels/draft_selection.greedy_lattice`; this is the same walk for CPU tests."""
+    b, steps, _ = candidates.shape
+    index = scores[:, 0, 0].argmax(-1)
+    path = [index]
+    for j in range(1, steps):
+        index = scores[torch.arange(b), j, index].argmax(-1)
+        path.append(index)
+    return candidates.gather(-1, torch.stack(path, dim=1)[..., None])[..., 0]
