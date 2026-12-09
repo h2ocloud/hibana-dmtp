@@ -40,9 +40,14 @@ from the verified `norm` stream.
 
 ## Current limits
 
-The first version is eager (no CUDA graphs) and greedy-only: a sampled request decodes without drafts. A request that
-resumes from a cached prefix is not drafted (the drafter's features were not stored with the prefix): it decodes plainly,
-exactly as without speculation. HIBANA_SPEC may be 1..7; depth 1 is the MTP head alone.
+Greedy-only: a sampled request decodes without drafts. A request that resumes from a cached prefix is not drafted (the
+drafter's features were not stored with the prefix): it decodes plainly, exactly as without speculation. HIBANA_SPEC may be
+1..7; depth 1 is the MTP head alone. The accepted rows' context K/V are written eagerly after each verification (no device
+feedback yet), and the sliding window needs at least seven rows (the block's own rows share FlashInfer's window).
+
+With CUDA graphs (`capture_graphs`, as for every proposer) a round is the MTP step's graph, one block graph per batch bucket
+(embedding, conditioner, five layers, selector; FlashInfer paged prefill over the caches) and the greedy walk; without them
+the reference attention runs over gathered rows, many times slower and meant for tests.
 
 ## Correctness
 

@@ -105,6 +105,7 @@ def test_the_budget_adds_the_block_drafters_weights_rings_and_full_layer_pages(t
     fixed, page = spec_budget.budget(spec_budget.SpecConfig("dmtp", 7), 4, target=FLASHNEXT)
     kv_heads, head_dim = cfg["num_key_value_heads"], cfg["head_dim"]
     layer_row = 2 * kv_heads * head_dim * 2
-    ring = (4 + 1) * 8 * 2 * layer_row  # two sliding layers, window 8
+    ring = ((4 + 1) * (8 + 8) + 4 * 8) * 2 * layer_row  # two sliding layers, window 8: rings with their block rows, scratch rows
+    full_rows = (2 * 4 + 1) * 8 * layer_row  # the full layer's block rows and scratch rows
     assert page == mtp_page + layer_row  # the one full-attention layer's K/V per target page
-    assert fixed - mtp_fixed == ring + 1000 + 2 * 100 + 128 * 2**20
+    assert fixed - mtp_fixed == ring + full_rows + 1000 + 2 * 100 + 128 * 2**20

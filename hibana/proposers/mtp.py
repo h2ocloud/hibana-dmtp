@@ -220,9 +220,10 @@ class MtpProposer:
             return Proposal(torch.stack(drafts, dim=1), torch.stack(laws, dim=1), torch.stack(supports, dim=1), confidence=confidence, columns=columns)
         return Proposal(torch.stack(drafts, dim=1), confidence=confidence, columns=columns)
 
-    def first_step(self, requests, pages, inputs):
-        """One eager head step from each request's pending input: (the head's output [b, W], its token [b]). The first
-        step of `propose`, without the later ones: DMTP builds its block on it (`proposers/dmtp.py`)."""
+    def first_step(self, requests, pages, inputs, graphs=False):
+        """One head step from each request's pending input: (the head's output [b, W], its token [b]), through the draft
+        graphs when `graphs` and they are captured. The first step of `propose`, without the later ones: DMTP builds its
+        block on it (`proposers/dmtp.py`)."""
         hids, kv = [], []
         for i, req in enumerate(requests):
             state = self._state(req)
@@ -231,6 +232,9 @@ class MtpProposer:
                 raise ValueError("draft pending input does not match committed prefix")
             hids.append(state.pending_hidden)
             kv.append(torch.cat([req.pages[1:pos], pages[i, :1]]))
+        if graphs and self.graphs is not None:
+            hidden, token, _, _ = self._step(inputs.tokens, torch.cat(hids), inputs.positions, pages[:, 0], kv, True)
+            return hidden, token
         hidden = self.head.forward(inputs.tokens, torch.cat(hids), inputs.positions, pages[:, 0], [1] * len(kv), kv)
         return hidden, draft_argmax(self.head, hidden)
 

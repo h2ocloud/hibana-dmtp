@@ -170,7 +170,7 @@ class OracleDraft(dd.DmtpDraftModel):
     errors = None
 
     def selector(self, rows, t1):
-        b, k = len(self.requests), self.dc.top_k
+        b, k = rows.shape[0], self.dc.top_k  # a graph's bucket can pad the batch past the requests
         candidates = torch.zeros((b, dd.TAIL, k), dtype=torch.int64)
         errors = []
         for r, req in enumerate(self.requests):
@@ -226,13 +226,13 @@ class RecordingDmtp(DmtpProposer):
         kv = self.model.context_kv(hidden, torch.arange(state.end))
         low = max(0, state.end - self.window)
         for layer, (k, v) in enumerate(kv):
-            if layer in self.ring:
-                at = state.slot * self.window + torch.arange(low, state.end) % self.window
-                got = (self.ring[layer][0][at], self.ring[layer][1][at])
+            if layer in self.sliding:
+                at = state.slot * self.pitch + torch.arange(low, state.end) % self.window
+                got = (self.caches[layer][0][at], self.caches[layer][1][at])
                 want = (k[low:], v[low:])
             else:
                 at = self.page_log[id(req)][:state.end].long()
-                got = (self.pool[layer][0][at], self.pool[layer][1][at])
+                got = (self.caches[layer][0][at], self.caches[layer][1][at])
                 want = (k, v)
             for a, b in zip(got, want):
                 torch.testing.assert_close(a.float(), b, rtol=2e-2, atol=2e-2)
@@ -251,13 +251,13 @@ class DraftSide(DraftTarget):
         return head_logits(x)
 
 
-def make_draft():
-    cfg = tiny_config(window=6)
+def make_draft(window=6):
+    cfg = tiny_config(window=window)
     cfg["dflash_config"]["target_layer_ids"] = [*LAYERS, 11]
     return OracleDraft(cfg, tiny_weights(cfg, seed=4), DraftSide(), max_context=4096)
 
 
-def harness(slots=12, max_batch=4, pages=20_000, k=7):
+def harness(slots=12, max_batch=4, pages=20_000, k=7, proposer_class=None, window=6):
     head = Head(pages)
     ex = Executor.__new__(Executor)
     ex.target, ex.device, ex.max_context, ex.max_batch = FLASHNEXT, CPU, 4096, max_batch
@@ -268,7 +268,7 @@ def harness(slots=12, max_batch=4, pages=20_000, k=7):
     ex.spec, ex.graphs, ex.use_graphs = None, None, False
     ex._paged_prefill = ex._decode_wrapper = SimpleNamespace(plan=lambda *a, **kw: None)
     ex.model = StubTarget(ex.state_pool)
-    proposer = RecordingDmtp(make_draft(), head, ProposerContext(CPU, max_batch, ex.max_context), k=k)
+    proposer = (proposer_class or RecordingDmtp)(make_draft(window), head, ProposerContext(CPU, max_batch, ex.max_context), k=k)
     ex.set_proposer(proposer)
     sched = Scheduler(ex, SchedulerConfig(max_running=max_batch, chunk_size=4096, prefill_budget=4096, solo_chunk_size=8192))
     return SimpleNamespace(ex=ex, proposer=proposer, sched=sched)

@@ -116,16 +116,21 @@ def budget(spec, batch, *, cache_slots=96, target=None):
         fixed += 256 * 2**20 + cache_slots * cfg['hidden_size'] * 2
         page_bytes = cfg['num_hidden_layers'] * 2 * cfg['num_key_value_heads'] * cfg['head_dim'] * 2
     if spec.name == 'dmtp':
-        # on top of the MTP head above: the block drafter's weights, a window ring per sliding layer for every active
-        # request, and the full-attention layer's K/V per target page (proposers/dmtp.py)
+        # on top of the MTP head above: the block drafter's weights; per sliding layer a ring of `window` rows and the
+        # block's eight rows for every slot (and a slot 0 that is never used), then eight scratch rows for every padded
+        # request of a graph replay; the full-attention layer's K/V per target page and its block and scratch rows; and
+        # FlashInfer's split-KV workspace (proposers/dmtp.py, dmtp_graphs.py)
+        from hibana.model.dmtp_draft import BLOCK
         from hibana.proposers.factory import draft_snapshot
         snapshot = draft_snapshot(spec.name, spec.draft_dir, t)
         weights, largest = tensor_bytes(snapshot)
         cfg = json.loads((snapshot / 'config.json').read_text())
         layer_row = 2 * cfg['num_key_value_heads'] * cfg['head_dim'] * 2  # one layer's K and V of a token, BF16
         full = len(cfg['dflash_config']['full_attention_layer_ids'])
-        fixed += (batch + 1) * cfg['dflash_config']['swa_window_size'] * (cfg['num_hidden_layers'] - full) * layer_row
-        fixed += weights + 2 * largest + 128 * 2**20
+        sliding = cfg['num_hidden_layers'] - full
+        fixed += ((batch + 1) * (cfg['dflash_config']['swa_window_size'] + BLOCK) + batch * BLOCK) * sliding * layer_row
+        fixed += (2 * batch + 1) * BLOCK * full * layer_row
+        fixed += weights + 2 * largest + 128 * 2**20 * max(1, -(-batch // 32))
         page_bytes += full * layer_row
     # the model's own per-slot state after each verified row (`StatePool.aux`)
     fixed += batch * (spec.depth + 1) * t.slot_state_bytes

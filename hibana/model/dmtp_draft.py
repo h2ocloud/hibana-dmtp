@@ -219,7 +219,25 @@ class DmtpDraftModel:
     # ---- the block ---------------------------------------------------------------------------------------------------
     def forward(self, ids: torch.Tensor, positions: torch.Tensor, h_mtp: torch.Tensor, context: list) -> torch.Tensor:
         """ids [B, 8] and positions [B, 8] (L .. L+7), h_mtp [B, hidden]; context[b][layer] = (keys, values, positions) of
-        request b's committed rows -> the final mixer's output [B, 8, hidden]."""
+        request b's committed rows -> the final mixer's output [B, 8, hidden]. The reference attention: a masked softmax
+        over each request's gathered rows."""
+        dc = self.dc
+        b, s = ids.shape
+
+        def reference(layer, q, k, v):
+            attended = []
+            for r in range(b):
+                rows = slice(r * s, (r + 1) * s)
+                kc, vc, pc = context[r][layer]
+                attended.append(attend(q[rows], kc, vc, pc, k[rows], v[rows], positions[r], None if dc.full(layer) else dc.window))
+            return torch.stack(attended).reshape(b, s, dc.heads * self.head_dim)
+        return self.run_block(ids, positions, h_mtp, reference)
+
+    def run_block(self, ids: torch.Tensor, positions: torch.Tensor, h_mtp: torch.Tensor, attention) -> torch.Tensor:
+        """The block's layers with the attention supplied: `attention(layer, q, k, v)` takes the rotated queries
+        [B * 8, heads, head_dim] and the block's own keys (rotated) and values [B * 8, kv_heads, head_dim] and returns
+        [B, 8, heads * head_dim]. The reference reads gathered context rows; the paged one (`proposers/dmtp_graphs.py`)
+        writes the block's rows into the K/V caches and attends through FlashInfer, so the whole call can be captured."""
         w, dc = self.weights, self.dc
         b, s = ids.shape
         if s != BLOCK:
@@ -238,13 +256,7 @@ class DmtpDraftModel:
             v = F.linear(flat, w[sa + "v_proj.weight"]).view(-1, self.kv_heads, self.head_dim)
             pos = positions.reshape(-1)
             q, k = (rotate_partial(t, pos, self.cos, self.sin, dc.rotary_dim) for t in (q, k))
-            attended = []
-            for r in range(b):
-                rows = slice(r * s, (r + 1) * s)
-                kc, vc, pc = context[r][layer]
-                attended.append(attend(q[rows], kc, vc, pc, k[rows], v[rows], positions[r], None if dc.full(layer) else dc.window))
-            attn = torch.stack(attended).reshape(b, s, dc.heads * self.head_dim)
-            attn = attn * torch.sigmoid(F.linear(x, w[sa + "output_gate_proj.weight"]))
+            attn = attention(layer, q, k, v) * torch.sigmoid(F.linear(x, w[sa + "output_gate_proj.weight"]))
             hyper = hc_combine(self._finish_conv(F.linear(attn, w[sa + "o_proj.weight"]), coef, p + "attention_conv"), res, w, p + "attn_hc", dc.hc)
             mixed, res = hc_mix(hyper, w, p + "mlp_hc", dc.hc, self.hidden, dc.eps)
             x, coef = self._prepare_conv(mixed, p + "mlp_conv")
